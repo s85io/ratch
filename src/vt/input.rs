@@ -9,7 +9,8 @@
 
 use std::ops::Range;
 
-use super::parser::{Parser, Token};
+use super::filter;
+use super::parser::{Csi, Parser, Token};
 
 const SHIFT: u16 = 1;
 const CTRL: u16 = 4;
@@ -110,34 +111,42 @@ pub fn starts_with_key(keys: &[u8], key: u8) -> bool {
         && (held == CTRL || shift_ok && held == CTRL | SHIFT)
 }
 
+/// Passive SGR mouse motion with no button held (e.g. `CSI <35;x;yM`, with
+/// optional Shift/Meta/Ctrl bits 4/8/16). Clicks, drags, and wheel stay active.
+fn is_mouse_hover(csi: &Csi<'_>) -> bool {
+    csi.private == b'<'
+        && csi.inter == 0
+        && matches!(csi.fin, b'M' | b'm')
+        && csi.param(0).is_some_and(|cb| cb & !28 == 35)
+}
+
 /// What a piece of keyboard input amounts to.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Scan {
-    /// Someone is at this terminal: anything but the reports below.
+    /// Someone is at this terminal: anything but the passive tokens below.
     pub active: bool,
-    /// Where the terminal reported its size in-band (mode 2048).
-    pub size_reports: Vec<Range<usize>>,
+    /// Byte ranges to drop when this client is not the session owner: terminal
+    /// replies, focus-out, and passive mouse hover.
+    pub non_owner_drop: Vec<Range<usize>>,
 }
 
 /// Look through keyboard input for what a person did. A terminal also sends
-/// things on its own: its new size, and that it lost focus (a phone's
-/// terminal going into the background, say). Those do not count; gaining
-/// focus does, since it is what clicking on a window does.
+/// things on its own: query replies (size, cursor position, colour scheme,
+/// device attributes, mode reports, OSC/DCS/APC answers), losing focus (a
+/// phone's terminal going into the background, say), and passive mouse hover.
+/// Those do not count; real typing, clicks, drags, wheel, and gaining focus do.
 pub fn scan(input: &[u8]) -> Scan {
     let mut scan = Scan::default();
     let mut parser = Parser::new();
     let mut at = 0;
     parser.feed(input, |token| {
         let len = token.raw().len();
-        match token {
-            Token::Csi(csi)
-                if (csi.private, csi.inter, csi.fin) == (0, 0, b't')
-                    && csi.param(0) == Some(48) =>
-            {
-                scan.size_reports.push(at..at + len);
-            }
-            Token::Csi(csi) if csi.raw == b"\x1b[O" => {}
-            _ => scan.active = true,
+        let passive = filter::is_reply(&token)
+            || matches!(token, Token::Csi(csi) if csi.raw == b"\x1b[O" || is_mouse_hover(&csi));
+        if passive {
+            scan.non_owner_drop.push(at..at + len);
+        } else {
+            scan.active = true;
         }
         at += len;
     });
@@ -208,19 +217,61 @@ mod tests {
             scan(b"\x1b[48;24;80;480;640t\x1b[O"),
             Scan {
                 active: false,
-                size_reports: vec![0..19],
+                non_owner_drop: vec![0..19, 19..22],
             }
         );
-        assert!(scan(b"\x1b[I").active);
-        assert!(scan(b"a").active);
-        assert!(scan(b"\x1b").active);
-        assert!(scan(b"\x1b[<35;10;5M").active);
+        // Terminal replies, focus-out, and passive mouse hover are not human activity.
+        for passive in [
+            &b"\x1b[24;80R"[..],                 // CPR
+            b"\x1b[?997;1n",                     // mode 2031 colour scheme
+            b"\x1b[?62;22c",                     // DA1
+            b"\x1b[>0;10;1c",                    // DA2
+            b"\x1b[?2026;2$y",                   // DECRPM
+            b"\x1b[?1u",                         // kitty keyboard flags reply
+            b"\x1b]11;rgb:0c0c/0c0c/0c0c\x1b\\", // OSC 11 reply
+            b"\x1bP>|ghostty 1.0\x1b\\",         // DCS XTVERSION reply
+            b"\x1b_Gi=1;OK\x1b\\",               // Kitty graphics reply
+            b"\x1b[O",                           // focus-out
+            b"\x1b[<35;10;5M",                   // SGR mouse hover
+            b"\x1b[<39;10;5M",                   // Shift + hover
+            b"\x1b[<43;10;5M",                   // Meta + hover
+            b"\x1b[<51;10;5M",                   // Ctrl + hover
+            b"\x1b[<35;10;5m",                   // SGR hover release
+        ] {
+            let s = scan(passive);
+            assert!(
+                !s.active && s.non_owner_drop == vec![0..passive.len()],
+                "{:?}: {s:?}",
+                String::from_utf8_lossy(passive)
+            );
+        }
+        // Real human activity: focus-in, typing, Escape, mouse click/drag/wheel, F3.
+        for active in [
+            &b"\x1b[I"[..],    // focus-in
+            b"a",              // key
+            b"\x1b",           // Escape
+            b"\x1b[R",         // F3 (single/zero param, not CPR)
+            b"\x1b[<0;10;5M",  // left click
+            b"\x1b[<0;10;5m",  // left release
+            b"\x1b[<32;10;5M", // left drag
+            b"\x1b[<33;10;5M", // middle drag
+            b"\x1b[<34;10;5M", // right drag
+            b"\x1b[<64;10;5M", // scroll wheel up
+            b"\x1b[<65;10;5M", // scroll wheel down
+        ] {
+            let s = scan(active);
+            assert!(
+                s.active && s.non_owner_drop.is_empty(),
+                "{:?}: {s:?}",
+                String::from_utf8_lossy(active)
+            );
+        }
         let mixed = b"k\x1b[48;24;80;480;640t";
         assert_eq!(
             scan(mixed),
             Scan {
                 active: true,
-                size_reports: vec![1..20],
+                non_owner_drop: vec![1..20],
             }
         );
         assert_eq!(scan(b""), Scan::default());

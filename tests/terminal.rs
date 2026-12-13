@@ -767,3 +767,233 @@ fn same_size_nudge_hides_narrower_repaint_from_attaching_client() {
     re.send(DETACH);
     re.finish();
 }
+
+/// A mismatched terminal parks the previous owner, stops narrow output from
+/// corrupting its screen, ignores terminal replies and passive mouse hover
+/// without ping-ponging, and lets a keypress take over cleanly without typing
+/// the wake-up key into the program.
+#[test]
+fn mismatched_client_parks_owner_ignores_replies_and_takes_over_cleanly() {
+    let home = Home::new("park_takeover");
+    let script = r#"
+printf '\033[?1049h\033[?1000h\033[?1006h\033[?1004h\033[?2048h'
+stty -echo
+(
+    last=
+    while :; do
+        now=$(stty size </dev/tty)
+        if [ "$now" != "$last" ]; then
+            printf 'SZ:%s\r\n' "$now"
+            last=$now
+        fi
+        sleep 0.02
+    done
+) &
+while IFS= read -r line; do
+    printf 'GOT:%s\r\n' "$line"
+done
+"#;
+    let mut desk = Term::sized(&home, &["new", "s", "sh", "-c", script], 24, 80);
+    desk.expect("SZ:24 80");
+    desk.mark();
+
+    // Narrow phone attaches: desktop is parked before the pty shrinks.
+    let mut phone = Term::sized(&home, &["attach", "-n", "0", "s"], 20, 45);
+    phone.expect("SZ:20 45");
+    desk.expect("active on another terminal (45x20)");
+    std::thread::sleep(Duration::from_millis(200));
+    desk.pump(Duration::from_millis(50));
+    let parked_seen = String::from_utf8_lossy(&desk.seen).into_owned();
+    assert!(
+        !parked_seen.contains("SZ:20 45"),
+        "narrow output leaked to parked desktop: {parked_seen:?}"
+    );
+    for undo in ["\x1b[?1049l", "\x1b[?1000l", "\x1b[?1006l", "\x1b[?2048l"] {
+        assert!(
+            parked_seen.contains(undo),
+            "parked terminal missing {undo:?}: {parked_seen:?}"
+        );
+    }
+    assert!(
+        !parked_seen.contains("1004"),
+        "parking must not toggle focus mode 1004: {parked_seen:?}"
+    );
+
+    // Terminal replies, focus-out, and passive mouse hover on the parked
+    // terminal must not wake it or cause resize ping-pong.
+    desk.mark();
+    phone.mark();
+    for passive in [
+        &b"\x1b[24;80R"[..],
+        b"\x1b[?997;1n",
+        b"\x1b[?62;22c",
+        b"\x1b]11;rgb:0000/0000/0000\x1b\\",
+        b"\x1b[O",
+        b"\x1b[<35;10;5M",
+    ] {
+        desk.send(passive);
+    }
+    std::thread::sleep(Duration::from_millis(350));
+    for _ in 0..5 {
+        desk.pump(Duration::from_millis(20));
+        phone.pump(Duration::from_millis(20));
+    }
+    let phone_after_passive = String::from_utf8_lossy(&phone.seen).into_owned();
+    assert!(
+        !phone_after_passive.contains("active on another terminal")
+            && !phone_after_passive.contains("SZ:24 80"),
+        "passive replies stole ownership from phone: {phone_after_passive:?}"
+    );
+    let desk_after_passive = String::from_utf8_lossy(&desk.seen).into_owned();
+    assert!(
+        !desk_after_passive.contains("SZ:24 80") && !desk_after_passive.contains("SZ:20 45"),
+        "parked desktop woke on passive input: {desk_after_passive:?}"
+    );
+
+    // Pressing a key on the parked desktop takes over cleanly and parks the
+    // phone, without forwarding the wake-up key to the program.
+    desk.mark();
+    phone.mark();
+    desk.send(b"WAKEUP\r");
+    desk.expect("SZ:24 80");
+    phone.expect("active on another terminal (80x24)");
+    let resumed_seen = String::from_utf8_lossy(&desk.seen).into_owned();
+    for redo in ["\x1b[?1049h", "\x1b[?1000h", "\x1b[?1006h"] {
+        assert!(
+            resumed_seen.contains(redo),
+            "resumed desktop missing {redo:?}: {resumed_seen:?}"
+        );
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    phone.pump(Duration::from_millis(50));
+    let phone_parked = String::from_utf8_lossy(&phone.seen).into_owned();
+    assert!(
+        !phone_parked.contains("SZ:24 80"),
+        "wide output leaked to parked phone: {phone_parked:?}"
+    );
+
+    // Subsequent typing reaches the program; the wake-up key did not.
+    desk.send(b"after-wakeup\r");
+    desk.expect("GOT:after-wakeup");
+    let log = std::fs::read(home.file("s.log")).unwrap();
+    assert!(
+        contains(&log, b"GOT:after-wakeup") && !contains(&log, b"GOT:WAKEUP"),
+        "wake-up key leaked to program: {:?}",
+        String::from_utf8_lossy(&log)
+    );
+
+    phone.send(DETACH);
+    phone.finish();
+    desk.send(DETACH);
+    desk.finish();
+}
+
+/// Same-size terminals stay live together without parking each other, a `--ro`
+/// watcher of a different size never parks the owner, and non-owner passive
+/// replies/hover are filtered out before reaching the program.
+#[test]
+fn same_size_clients_and_readonly_watchers_do_not_park() {
+    let home = Home::new("same_ro_nopark");
+    let mut desk = Term::sized(
+        &home,
+        &["new", "s", "sh", "-c", "stty -echo; echo READY; cat"],
+        24,
+        80,
+    );
+    desk.expect("READY");
+
+    let mut peer = Term::sized(&home, &["attach", "-n", "0", "s"], 24, 80);
+    peer.expect("\x1b[?2026l");
+    let mut watcher = Term::sized(&home, &["attach", "--ro", "-n", "0", "s"], 20, 45);
+    watcher.expect("\x1b[?2026l");
+
+    // Make sure desk is the current owner before testing non-owner filtering.
+    desk.send(b"from-desk\r");
+    desk.expect("from-desk");
+    peer.expect("from-desk");
+    watcher.expect("from-desk");
+
+    // Non-owner passive replies and mouse hover must be dropped, while real
+    // typing from peer still reaches the program.
+    desk.mark();
+    peer.send(b"\x1b[24;80R\x1b[?997;1n\x1b[<35;10;5M");
+    std::thread::sleep(Duration::from_millis(100));
+    peer.send(b"from-peer\r");
+    desk.expect("from-peer");
+    watcher.expect("from-peer");
+
+    for (name, term) in [
+        ("desk", &mut desk),
+        ("peer", &mut peer),
+        ("watcher", &mut watcher),
+    ] {
+        term.pump(Duration::from_millis(50));
+        let seen = String::from_utf8_lossy(&term.seen);
+        assert!(
+            !seen.contains("active on another terminal"),
+            "{name} was unexpectedly parked: {seen:?}"
+        );
+    }
+    let log = std::fs::read(home.file("s.log")).unwrap();
+    assert!(
+        contains(&log, b"from-peer")
+            && !contains(&log, b"24;80R")
+            && !contains(&log, b"?997;1n")
+            && !contains(&log, b"<35;10;5M"),
+        "non-owner passive input reached program: {:?}",
+        String::from_utf8_lossy(&log)
+    );
+
+    watcher.send(DETACH);
+    watcher.finish();
+    peer.send(DETACH);
+    peer.finish();
+    desk.send(DETACH);
+    desk.finish();
+}
+
+/// Exiting the program while another client is parked ends promptly without
+/// waiting for the 2-second drain timeout, and the parked client resets mode
+/// 1004 cleanly on exit.
+#[test]
+fn exiting_while_a_client_is_parked_finishes_promptly() {
+    let home = Home::new("park_exit");
+    let mut desk = Term::sized(
+        &home,
+        &[
+            "new",
+            "s",
+            "sh",
+            "-c",
+            "printf '\\033[?1004hREADY\\n'; read x",
+        ],
+        24,
+        80,
+    );
+    desk.expect("READY");
+
+    let mut phone = Term::sized(&home, &["attach", "-n", "0", "s"], 20, 45);
+    desk.expect("active on another terminal (45x20)");
+    desk.mark();
+
+    let start = Instant::now();
+    phone.send(b"\r");
+    let (_, phone_status) = phone.finish();
+    let (desk_seen, desk_status) = desk.finish();
+    let elapsed = start.elapsed();
+
+    assert!(phone_status.success());
+    assert!(desk_status.success());
+    assert!(
+        desk_seen.contains("exited after"),
+        "parked desktop missing exit banner: {desk_seen:?}"
+    );
+    assert!(
+        desk_seen.contains("\x1b[?1004l"),
+        "parked desktop did not turn off mode 1004 on exit: {desk_seen:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "session stalled waiting for parked client ({elapsed:?})"
+    );
+}

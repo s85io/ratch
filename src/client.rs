@@ -31,6 +31,8 @@ pub enum Event<'a> {
     ReplayEnd,
     Skipped,
     Settled,
+    Parked { rows: u16, cols: u16 },
+    Resumed,
     Exit(Exit),
     Ack,
     Error(&'a str),
@@ -127,6 +129,8 @@ impl Link {
                 ServerMsg::ReplayEnd => Event::ReplayEnd,
                 ServerMsg::Skipped => Event::Skipped,
                 ServerMsg::Settled => Event::Settled,
+                ServerMsg::Parked { rows, cols } => Event::Parked { rows, cols },
+                ServerMsg::Resumed => Event::Resumed,
                 ServerMsg::Exit(exit) => Event::Exit(exit),
                 ServerMsg::Ack => Event::Ack,
                 ServerMsg::Error(text) => Event::Error(text),
@@ -278,6 +282,19 @@ impl Terminal {
         self.parser = Parser::new();
     }
 
+    /// Reset terminal modes for parking, keeping focus reporting (mode 1004)
+    /// untouched so we neither toggle it nor lose focus-in wakeup.
+    fn park_modes(&mut self) {
+        if self.plain {
+            return;
+        }
+        let mut bytes = b"\x18\x1b\\\x1b[?2026l".to_vec();
+        self.modes.reset_for_park(&mut bytes);
+        bytes.extend_from_slice(b"\x1b[0m\x1b[?25h");
+        let _ = sys::write_stdout(&bytes);
+        self.parser = Parser::new();
+    }
+
     fn leave(&mut self) {
         if self.entered {
             self.entered = false;
@@ -425,6 +442,8 @@ pub fn attach(names: &Names, session: &Session, mut link: Link, opts: &Options) 
     // While history is being played, the terminal may be answering queries
     // in it. Those answers arrive on stdin like typing and are picked out.
     let mut replies = Some(crate::vt::Filter::replies());
+    let mut parked = false;
+    let mut taking_over = false;
     if !opts.readonly {
         // For `env`: what this terminal's surroundings look like.
         let _ = crate::session::Env::capture(names).write(session);
@@ -490,37 +509,90 @@ pub fn attach(names: &Names, session: &Session, mut link: Link, opts: &Options) 
         if ready[2] {
             let mut output = Vec::new();
             let mut failed = None;
-            let mut history_done = false;
-            let mut settled = false;
+            let mut write_err = false;
+            let mut deferred_input = Vec::new();
+            let flush_output = |output: &mut Vec<u8>,
+                                hold: &mut Option<Hold>,
+                                term: &mut Terminal,
+                                write_err: &mut bool| {
+                if output.is_empty() || *write_err {
+                    output.clear();
+                    return;
+                }
+                let to_write = match hold.as_mut() {
+                    Some(h) => h.pass(output),
+                    None => std::mem::take(output),
+                };
+                output.clear();
+                if term.write(&to_write).is_err() {
+                    *write_err = true;
+                }
+            };
             let open = link.read(|event| match event {
                 Event::Output(data) => output.extend_from_slice(data),
-                Event::ReplayEnd => history_done = true,
+                Event::ReplayEnd => {
+                    flush_output(&mut output, &mut hold, &mut term, &mut write_err);
+                    // Anything the filter was still holding is typing after all.
+                    if let Some(mut filter) = replies.take() {
+                        filter.finish(&mut deferred_input);
+                    }
+                }
                 Event::Error(text) => failed = Some(text.to_owned()),
-                Event::Settled => settled = true,
+                Event::Settled => {
+                    flush_output(&mut output, &mut hold, &mut term, &mut write_err);
+                    if let Some(h) = hold.take() {
+                        h.release(&mut term);
+                    }
+                }
+                Event::Parked { rows, cols } => {
+                    flush_output(&mut output, &mut hold, &mut term, &mut write_err);
+                    if let Some(h) = hold.take() {
+                        h.release(&mut term);
+                    }
+                    replies = None;
+                    taking_over = false;
+                    if !parked {
+                        parked = true;
+                        term.park_modes();
+                        if !opts.quiet {
+                            let banner = if opts.plain {
+                                format!(
+                                    "\r\n[{prog}: session '{name}' active on another terminal ({cols}x{rows}) - press any key to take over]\r\n"
+                                )
+                            } else {
+                                format!(
+                                    "\r\n\x1b[2m[{prog}: session '{name}' active on another terminal ({cols}x{rows}) \u{2014} press any key to take over]\x1b[m\r\n"
+                                )
+                            };
+                            let _ = sys::write_stdout(banner.as_bytes());
+                        }
+                    }
+                }
+                Event::Resumed => {
+                    flush_output(&mut output, &mut hold, &mut term, &mut write_err);
+                    parked = false;
+                    taking_over = false;
+                    if let Some(h) = hold.take() {
+                        h.release(&mut term);
+                    }
+                    // Clear any mode kept while parked (such as focus mode 1004)
+                    // before the master restores the program's current modes.
+                    term.reset_modes();
+                    hold = holds.then(|| Hold::start(&mut term, status));
+                    replies = Some(crate::vt::Filter::replies());
+                }
                 Event::Skipped | Event::Exit(_) | Event::Ack => {}
             });
-            if let Some(h) = hold.as_mut() {
-                output = h.pass(&output);
-            }
-            if term.write(&output).is_err() {
+            flush_output(&mut output, &mut hold, &mut term, &mut write_err);
+            if write_err {
                 farewell(
                     &mut term,
                     format!("write failed after {}", age_since(started)),
                 );
                 return 1;
             }
-            if settled {
-                if let Some(h) = hold.take() {
-                    h.release(&mut term);
-                }
-            }
-            if history_done {
-                // Anything the filter was still holding is typing after all.
-                if let Some(mut filter) = replies.take() {
-                    let mut held = Vec::new();
-                    filter.finish(&mut held);
-                    ok &= link.send(ClientMsg::Input(&held)).is_ok();
-                }
+            if !deferred_input.is_empty() {
+                ok &= link.send(ClientMsg::Input(&deferred_input)).is_ok();
             }
             match (open, failed) {
                 (_, Some(text)) => {
@@ -564,6 +636,8 @@ pub fn attach(names: &Names, session: &Session, mut link: Link, opts: &Options) 
             // A key means something to us only when it arrives on its own,
             // as typed keys do; inside pasted text it is just text.
             if !opts.no_suspend && suspend_key != 0 && input::starts_with_key(keys, suspend_key) {
+                parked = false;
+                taking_over = false;
                 ok &= link.send(ClientMsg::Detach).is_ok();
                 term.leave();
                 let _ = sys::write_stdout(place.as_bytes());
@@ -584,6 +658,16 @@ pub fn attach(names: &Names, session: &Session, mut link: Link, opts: &Options) 
                 return 0;
             }
             if opts.readonly {
+                continue;
+            }
+            if parked {
+                let scan = input::scan(keys);
+                if scan.active && !taking_over {
+                    taking_over = true;
+                    let _ = crate::session::Env::capture(names).write(session);
+                    ok &= link.send(resize_msg(&link)).is_ok();
+                    ok &= link.send(ClientMsg::TakeOver).is_ok();
+                }
                 continue;
             }
             ok &= link.send(ClientMsg::Input(keys)).is_ok();

@@ -11,9 +11,12 @@
 
 use std::fmt;
 
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 /// The first version that can be sent [`ServerMsg::Settled`].
 pub const VERSION_SETTLED: u16 = 4;
+/// The first version that supports parking ([`ServerMsg::Parked`],
+/// [`ServerMsg::Resumed`], [`ClientMsg::TakeOver`]).
+pub const VERSION_PARKED: u16 = 6;
 pub const MAX_PAYLOAD: usize = 4096;
 const HEADER: usize = 4;
 const HELLO_MAGIC: [u8; 2] = *b"at";
@@ -119,6 +122,8 @@ pub enum ClientMsg<'a> {
     Clear,
     /// Take a new name.
     Rename(&'a [u8]),
+    /// A parked client asking to become the active terminal again.
+    TakeOver,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +139,13 @@ pub enum ServerMsg<'a> {
     Skipped,
     /// After an attach: the program has repainted, the screen may be shown.
     Settled,
+    /// Output is paused because another terminal of a different size owns the window.
+    Parked {
+        rows: u16,
+        cols: u16,
+    },
+    /// Output is resuming after being parked.
+    Resumed,
     Exit(Exit),
     Ack,
     Error(&'a str),
@@ -149,6 +161,7 @@ mod kind {
     pub const SIGNAL: u8 = 7;
     pub const CLEAR: u8 = 8;
     pub const RENAME: u8 = 9;
+    pub const TAKE_OVER: u8 = 10;
 
     pub const HELLO_ACK: u8 = 0x81;
     pub const OUTPUT: u8 = 0x82;
@@ -158,6 +171,8 @@ mod kind {
     pub const ACK: u8 = 0x86;
     pub const ERROR: u8 = 0x87;
     pub const SETTLED: u8 = 0x88;
+    pub const PARKED: u8 = 0x89;
+    pub const RESUMED: u8 = 0x8a;
 }
 
 const FLAG_READONLY: u8 = 1;
@@ -261,6 +276,7 @@ impl ClientMsg<'_> {
             ClientMsg::Signal(sig) => frame(out, kind::SIGNAL, 0, &[sig]),
             ClientMsg::Clear => frame(out, kind::CLEAR, 0, &[]),
             ClientMsg::Rename(name) => frame(out, kind::RENAME, 0, &name[..name.len().min(255)]),
+            ClientMsg::TakeOver => frame(out, kind::TAKE_OVER, 0, &[]),
         }
     }
 
@@ -302,7 +318,8 @@ impl ClientMsg<'_> {
             (kind::SIGNAL, 1) => ClientMsg::Signal(p[0]),
             (kind::CLEAR, 0) => ClientMsg::Clear,
             (kind::RENAME, 1..=255) => ClientMsg::Rename(p),
-            (kind::HELLO..=kind::RENAME, _) => return Err(bad),
+            (kind::TAKE_OVER, 0) => ClientMsg::TakeOver,
+            (kind::HELLO..=kind::TAKE_OVER, _) => return Err(bad),
             (other, _) => return Err(ProtoError::UnknownType(other)),
         })
     }
@@ -321,6 +338,11 @@ impl ServerMsg<'_> {
             ServerMsg::ReplayEnd => frame(out, kind::REPLAY_END, 0, &[]),
             ServerMsg::Skipped => frame(out, kind::SKIPPED, 0, &[]),
             ServerMsg::Settled => frame(out, kind::SETTLED, 0, &[]),
+            ServerMsg::Parked { rows, cols } => {
+                let (r, c) = (rows.to_le_bytes(), cols.to_le_bytes());
+                frame(out, kind::PARKED, 0, &[r[0], r[1], c[0], c[1]]);
+            }
+            ServerMsg::Resumed => frame(out, kind::RESUMED, 0, &[]),
             ServerMsg::Exit(Exit::Code(code)) => frame(out, kind::EXIT, 0, &[code]),
             ServerMsg::Exit(Exit::Signal(sig)) => frame(out, kind::EXIT, FLAG_SIGNALED, &[sig]),
             ServerMsg::Ack => frame(out, kind::ACK, 0, &[]),
@@ -346,11 +368,16 @@ impl ServerMsg<'_> {
             (kind::REPLAY_END, 0) => ServerMsg::ReplayEnd,
             (kind::SKIPPED, 0) => ServerMsg::Skipped,
             (kind::SETTLED, 0) => ServerMsg::Settled,
+            (kind::PARKED, 4) => ServerMsg::Parked {
+                rows: u16_at(p, 0),
+                cols: u16_at(p, 2),
+            },
+            (kind::RESUMED, 0) => ServerMsg::Resumed,
             (kind::EXIT, 1) if f.flags & FLAG_SIGNALED != 0 => ServerMsg::Exit(Exit::Signal(p[0])),
             (kind::EXIT, 1) => ServerMsg::Exit(Exit::Code(p[0])),
             (kind::ACK, 0) => ServerMsg::Ack,
             (kind::ERROR, _) => ServerMsg::Error(std::str::from_utf8(p).map_err(|_| bad)?),
-            (kind::HELLO_ACK..=kind::SETTLED, _) => return Err(bad),
+            (kind::HELLO_ACK..=kind::RESUMED, _) => return Err(bad),
             (other, _) => return Err(ProtoError::UnknownType(other)),
         })
     }
@@ -461,6 +488,7 @@ mod tests {
             ClientMsg::Signal(15),
             ClientMsg::Clear,
             ClientMsg::Rename(b"new-name"),
+            ClientMsg::TakeOver,
         ]
     }
 
@@ -474,6 +502,8 @@ mod tests {
             ServerMsg::ReplayEnd,
             ServerMsg::Skipped,
             ServerMsg::Settled,
+            ServerMsg::Parked { rows: 20, cols: 45 },
+            ServerMsg::Resumed,
             ServerMsg::Exit(Exit::Code(0)),
             ServerMsg::Exit(Exit::Code(127)),
             ServerMsg::Exit(Exit::Signal(9)),
@@ -592,12 +622,31 @@ mod tests {
                 &[kind::DETACH, 0, 1, 0, 7],
                 ProtoError::Malformed(kind::DETACH),
             ),
+            (
+                &[kind::TAKE_OVER, 0, 1, 0, 7],
+                ProtoError::Malformed(kind::TAKE_OVER),
+            ),
         ];
         for (bytes, expected) in cases {
             let mut decoder = Decoder::new();
             decoder.extend(bytes);
             let frame = decoder.next().unwrap().unwrap();
             assert_eq!(ClientMsg::decode(&frame).unwrap_err(), *expected);
+        }
+        for (bytes, expected) in [
+            (
+                &[kind::PARKED, 0, 2, 0, 1, 2][..],
+                ProtoError::Malformed(kind::PARKED),
+            ),
+            (
+                &[kind::RESUMED, 0, 1, 0, 1],
+                ProtoError::Malformed(kind::RESUMED),
+            ),
+        ] {
+            let mut decoder = Decoder::new();
+            decoder.extend(bytes);
+            let frame = decoder.next().unwrap().unwrap();
+            assert_eq!(ServerMsg::decode(&frame).unwrap_err(), expected);
         }
         let mut decoder = Decoder::new();
         decoder.extend(&[kind::INPUT, 0, 0xff, 0xff]);

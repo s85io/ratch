@@ -193,10 +193,15 @@ ratch work omp -c
   to a recent tail (~4 screens, dropping scrolled-off inline images) so
   attaching and resizing from a phone stays fast (`--full` disables this).
 - 📱 **Desktop and phone.** The window has the size of the terminal used
-  last: attached, typed or clicked in. Rapid live resizes are debounced so a
-  window drag or mobile keyboard animation triggers a single repaint. When
-  the phone detaches, the desktop gets its size back at once; a phone's
-  terminal in the background does not shrink it.
+  last: attached, typed or clicked in. When a terminal of a different size
+  takes over, the other terminal is automatically parked before the pty
+  resizes (resetting TUI modes and showing a status notice instead of
+  mismatched output), and pressing any key or focusing it takes the window
+  back cleanly without forwarding the wake-up key. Terminal query replies and
+  passive mouse hover from inactive terminals are ignored so two clients never
+  fight over the size. Rapid live resizes are debounced so a window drag or
+  mobile keyboard animation triggers a single repaint. When the phone
+  detaches, the desktop resumes at its full size automatically.
 - ⌨️ **The detach key** still works when the agent switches on the kitty
   keyboard protocol, as omp does.
 

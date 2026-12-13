@@ -211,6 +211,25 @@ impl Modes {
 
     /// Append what undoes this record on a terminal that is in it.
     pub fn reset(&self, out: &mut Vec<u8>) {
+        self.reset_masked(0, out);
+    }
+
+    /// Undo everything except focus reporting (mode 1004) and update this
+    /// record to match the parked terminal.
+    ///
+    /// Keeping mode 1004 avoids toggling it off and on (which can make a
+    /// focused terminal immediately emit focus-in), while still letting a
+    /// later focus-in wake the parked terminal. A full [`reset`](Modes::reset)
+    /// on detach or exit turns mode 1004 off as usual.
+    pub fn reset_for_park(&mut self, out: &mut Vec<u8>) {
+        let keep = bit(1004).unwrap_or(0);
+        self.reset_masked(keep, out);
+        let kept_on = self.on & keep;
+        *self = Modes::new();
+        self.on |= kept_on;
+    }
+
+    fn reset_masked(&self, keep: u32, out: &mut Vec<u8>) {
         let defaults = mask(&DEFAULT_ON);
         if self.alt_screen() {
             self.kitty[1].reset(out);
@@ -219,6 +238,9 @@ impl Modes {
         // final thing the user sees happen.
         for &mode in MODES.iter().rev() {
             let b = bit(mode).unwrap_or(0);
+            if b & keep != 0 {
+                continue;
+            }
             if (self.on ^ defaults) & b != 0 {
                 let _ = write!(
                     out,
@@ -390,6 +412,52 @@ mod tests {
             track(b"\x1b[?2026h\x1b[?12h\x1b[4h\x1b[20h\x1b[1000h"),
             Modes::new()
         );
+    }
+
+    #[test]
+    fn reset_for_park_keeps_focus_and_resets_everything_else() {
+        let with_focus = b"\x1b[>1u\x1b[?1049h\x1b[>3u\x1b[?1000h\x1b[?1006h\x1b[?1004h\x1b[?2004h\x1b[?2031h\x1b[?2048h\x1b[?5522h\x1b[?25l\x1b=\x1b[>4;2m\x1b[6 q";
+        let mut modes = track(with_focus);
+        let mut park = Vec::new();
+        modes.reset_for_park(&mut park);
+        let park_str = String::from_utf8(park.clone()).unwrap();
+        assert!(
+            !park_str.contains("1004"),
+            "must not toggle 1004: {park_str:?}"
+        );
+        for undo in [
+            "\x1b[<1u",
+            "\x1b[?25h",
+            "\x1b[?5522l",
+            "\x1b[?2048l",
+            "\x1b[?2031l",
+            "\x1b[?2004l",
+            "\x1b[?1006l",
+            "\x1b[?1000l",
+            "\x1b[?1049l",
+            "\x1b>",
+            "\x1b[>4m",
+            "\x1b[0 q",
+        ] {
+            assert!(park_str.contains(undo), "missing {undo:?} in {park_str:?}");
+        }
+        // Only mode 1004 remains active, so a full reset afterwards turns it off.
+        assert_eq!(modes, track(b"\x1b[?1004h"));
+        let mut final_reset = Vec::new();
+        modes.reset(&mut final_reset);
+        assert_eq!(String::from_utf8(final_reset).unwrap(), "\x1b[?1004l");
+
+        // When mode 1004 was off, reset_for_park must not enable it.
+        let without_focus = b"\x1b[?1049h\x1b[?1000h\x1b[?2048h";
+        let mut modes = track(without_focus);
+        let mut park = Vec::new();
+        modes.reset_for_park(&mut park);
+        let park_str = String::from_utf8(park).unwrap();
+        assert!(!park_str.contains("1004"), "{park_str:?}");
+        assert_eq!(modes, Modes::new());
+        let mut final_reset = Vec::new();
+        modes.reset(&mut final_reset);
+        assert_eq!(final_reset, b"");
     }
 
     #[test]

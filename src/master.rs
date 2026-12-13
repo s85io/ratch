@@ -23,7 +23,7 @@ use rustix::fs::OFlags;
 
 use crate::proto::{
     Attach, ClientMsg, Decoder, Exit, Redraw, Replay, ServerMsg, MAX_PAYLOAD, VERSION,
-    VERSION_SETTLED,
+    VERSION_PARKED, VERSION_SETTLED,
 };
 use crate::ring::Ring;
 use crate::session::{Info, Lock, Names, Probe, Session, SockId};
@@ -183,6 +183,9 @@ impl Collecting {
 enum Phase {
     /// Connected, not receiving output.
     Idle,
+    /// Attached, but paused while another terminal of a different size owns
+    /// the window.
+    Parked,
     /// Waiting for a same-size `Nudge` (`cols - 1`) to finish so the
     /// throwaway narrower repaint is not sent to this client.
     WaitNudge {
@@ -235,6 +238,8 @@ struct Client {
     /// Replay setting from the latest attach, used to size the initial
     /// trimmed repaint (`-n 0` / `-n N` / default).
     replay_pref: Replay,
+    /// Redraw preference from the latest attach, reused when unparking.
+    redraw_pref: Redraw,
     /// True until the initial attach repaint has been delivered or settled.
     attach_repaint: bool,
     /// Its input did not fit; not read again until the program catches up.
@@ -265,6 +270,7 @@ impl Client {
             dump: false,
             full: false,
             replay_pref: Replay::Default,
+            redraw_pref: Redraw::Unspec,
             attach_repaint: false,
             paused: false,
             eof: false,
@@ -288,6 +294,11 @@ impl Client {
     /// Can it be the terminal whose size the window has?
     fn may_size(&self) -> bool {
         self.attached() && !self.readonly && !self.dump && self.size.is_some()
+    }
+
+    /// Can this client be parked while another terminal owns a different size?
+    fn can_park(&self) -> bool {
+        self.may_size() && self.version >= VERSION_PARKED
     }
 
     /// Write as much pending output as the socket takes.
@@ -378,7 +389,10 @@ impl Client {
         let was_backlogged = self.has_output();
         while self.out.len() - self.out_at < OUT_HIGH {
             let limit = match &self.phase {
-                Phase::Idle | Phase::WaitNudge { .. } | Phase::WaitRepaint { .. } => return,
+                Phase::Idle
+                | Phase::Parked
+                | Phase::WaitNudge { .. }
+                | Phase::WaitRepaint { .. } => return,
                 Phase::Replay { end, .. } => *end,
                 Phase::Live => {
                     if self.dump {
@@ -537,6 +551,8 @@ enum Cmd {
     Hello(u16),
     /// Someone is using this client's terminal.
     Active,
+    /// A parked client is taking over the window.
+    TakeOver,
     Attach(Attach),
     Detach,
     Resize(Winsize),
@@ -1006,6 +1022,7 @@ impl Master<'_> {
         let now = Instant::now();
         if self.pending_resize.is_some_and(|(_, due)| now >= due) {
             if let Some((size, _)) = self.pending_resize.take() {
+                self.sync_parking(Some(size));
                 if self.nudge.is_some() || !same_cells(Some(size), sys::winsize_of(&self.pty)) {
                     self.resize(size);
                     self.repaint = Some(Watch::new(REPAINT_MIN, REPAINT_MAX));
@@ -1085,6 +1102,168 @@ impl Master<'_> {
         }
     }
 
+    fn owner_size(&self) -> Option<Winsize> {
+        let owner = self.owner?;
+        self.clients
+            .iter()
+            .find(|c| c.id == owner && c.may_size())
+            .and_then(|c| c.size)
+    }
+
+    /// Compute the replay range for `self.clients[i]` and put it in the right
+    /// streaming phase (`WaitNudge`, `WaitRepaint`, or `Replay`).
+    fn begin_stream(&mut self, i: usize, fresh: bool) {
+        let dump = self.clients[i].dump;
+        let replay = self.clients[i].replay_pref;
+        // For interactive attaches, anchor replay before any in-progress
+        // `CSI 3J` repaint so we never stream half of it raw or inject
+        // `modes.restore()` mid-frame.
+        let total = if dump {
+            self.ring.total()
+        } else {
+            self.collecting
+                .as_ref()
+                .map_or(self.ring.total(), |c| c.start)
+        };
+        let start = if dump {
+            match replay {
+                Replay::None => total,
+                Replay::Lines(n) => self.ring.lines_back(n),
+                Replay::Default => {
+                    let want = self
+                        .ring
+                        .history_start()
+                        .max(total.saturating_sub(REPLAY_DEFAULT));
+                    self.ring.mark_from(want).unwrap_or(total)
+                }
+            }
+        } else if self.modes.alt_screen() {
+            // A full-screen program repaints; old output would only flash by
+            // underneath it.
+            total
+        } else {
+            match replay {
+                Replay::None => total,
+                Replay::Lines(n) => {
+                    let cap = u64::from(n)
+                        .saturating_mul(1024)
+                        .clamp(REPLAY_DEFAULT, REPLAY_LINES_CAP);
+                    self.ring
+                        .lines_back_bounded(n, self.clear_floor, cap)
+                        .min(total)
+                }
+                Replay::Default => {
+                    // If the latest `CSI 3J` repaint is still in the ring and
+                    // not followed by more than REPLAY_DEFAULT of extra output,
+                    // start right at it so `fill` can trim it cleanly even when
+                    // redraw is off.
+                    let latest_repaint = self.repaints.back().copied().filter(|s| {
+                        s.start >= self.ring.history_start()
+                            && s.start >= self.clear_floor
+                            && s.end <= total
+                            && s.end.saturating_sub(s.start) <= COLLECT_MAX_BYTES
+                            && total.saturating_sub(s.end) <= REPLAY_DEFAULT
+                    });
+                    if let Some(span) = latest_repaint {
+                        span.start
+                    } else {
+                        let want = self
+                            .ring
+                            .history_start()
+                            .max(self.clear_floor)
+                            .max(total.saturating_sub(REPLAY_DEFAULT))
+                            .min(total);
+                        if want == self.clear_floor && want >= self.ring.oldest() {
+                            // `clear_floor` is already a token boundary.
+                            want
+                        } else {
+                            self.ring.mark_from(want).unwrap_or(total).min(total)
+                        }
+                    }
+                }
+            }
+        };
+        let client = &mut self.clients[i];
+        client.attach_repaint = !dump;
+        client.settle = !dump && client.version >= VERSION_SETTLED;
+        if !dump && !fresh {
+            if self.nudge.is_some() {
+                // Do not stream the throwaway `cols - 1` repaint to this
+                // client; wait until the real size is restored.
+                client.phase = Phase::WaitNudge {
+                    replay_start: start,
+                    replay_end: total,
+                };
+                return;
+            }
+            if start < total && self.repaint.is_some() && !self.modes.alt_screen() {
+                // Give the program a brief window to answer SIGWINCH with its
+                // own `CSI 3J` repaint before replaying stale history that
+                // would be wiped immediately anyway.
+                client.phase = Phase::WaitRepaint {
+                    replay_start: start,
+                    replay_end: total,
+                    live_start: total,
+                    deadline: Instant::now() + WAIT_REPAINT_MAX,
+                };
+                return;
+            }
+        }
+        client.pos = start;
+        client.phase = Phase::Replay {
+            end: total,
+            resume_at: total,
+            filter: Filter::queries(),
+        };
+    }
+
+    fn unpark_client(&mut self, i: usize, trigger_redraw: bool) {
+        let size = self.clients[i].size;
+        let redraw_pref = self.clients[i].redraw_pref;
+        self.clients[i].send(ServerMsg::Resumed);
+        if trigger_redraw {
+            if self.redraw_method(redraw_pref) == Redraw::None {
+                if let Some(sz) = size.filter(|s| !same_cells(Some(*s), self.window())) {
+                    self.resize(sz);
+                }
+            } else {
+                self.do_redraw(redraw_pref, size);
+            }
+        }
+        self.begin_stream(i, false);
+    }
+
+    /// Park non-owner clients whose size differs from the active terminal's,
+    /// and unpark any whose size now matches.
+    fn sync_parking(&mut self, owner_size: Option<Winsize>) {
+        let Some(target) = owner_size
+            .filter(valid_size)
+            .or_else(|| self.owner_size())
+            .or_else(|| self.window().filter(valid_size))
+        else {
+            return;
+        };
+        for j in 0..self.clients.len() {
+            if Some(self.clients[j].id) == self.owner || !self.clients[j].can_park() {
+                continue;
+            }
+            if !same_cells(self.clients[j].size, Some(target)) {
+                if !matches!(self.clients[j].phase, Phase::Parked) {
+                    let client = &mut self.clients[j];
+                    client.phase = Phase::Parked;
+                    client.settle = false;
+                    client.attach_repaint = false;
+                    client.send(ServerMsg::Parked {
+                        rows: target.ws_row,
+                        cols: target.ws_col,
+                    });
+                }
+            } else if matches!(self.clients[j].phase, Phase::Parked) {
+                self.unpark_client(j, false);
+            }
+        }
+    }
+
     /// When the terminal whose size the window has goes, the window takes
     /// the size of the one used most recently of those still attached.
     fn find_owner(&mut self) {
@@ -1098,12 +1277,16 @@ impl Master<'_> {
         let next = self
             .clients
             .iter()
-            .filter(|c| c.may_size())
-            .max_by_key(|c| c.active)
-            .map(|c| (c.id, c.size));
-        self.owner = next.map(|(id, _)| id);
-        if let Some((_, Some(size))) = next {
-            if !same_cells(Some(size), self.window()) {
+            .enumerate()
+            .filter(|(_, c)| c.may_size())
+            .max_by_key(|(_, c)| c.active)
+            .map(|(idx, c)| (idx, c.id, c.size));
+        self.owner = next.map(|(_, id, _)| id);
+        if let Some((idx, _, Some(size))) = next {
+            self.sync_parking(Some(size));
+            if matches!(self.clients[idx].phase, Phase::Parked) {
+                self.unpark_client(idx, true);
+            } else if !same_cells(Some(size), self.window()) {
                 self.resize(size);
             }
         }
@@ -1213,7 +1396,9 @@ impl Master<'_> {
             return false;
         }
         let total = self.ring.total();
-        let caught_up = |c: &Client| !c.attached() || (c.pos >= total && !c.has_output());
+        let caught_up = |c: &Client| {
+            !c.attached() || matches!(c.phase, Phase::Parked) || (c.pos >= total && !c.has_output())
+        };
         let until = *self
             .drain_until
             .get_or_insert_with(|| Instant::now() + DRAIN);
@@ -1456,24 +1641,32 @@ impl Master<'_> {
                             continue;
                         }
                         let scan = input::scan(data);
-                        // A terminal that is not setting the size reports a
-                        // size that is not the program's.
-                        let mut kept = 0;
-                        if self.owner != Some(client.id) {
-                            for cut in &scan.size_reports {
-                                self.input.extend(&data[kept..cut.start]);
-                                kept = cut.end;
+                        if matches!(client.phase, Phase::Parked) {
+                            if scan.active {
+                                Cmd::TakeOver
+                            } else {
+                                continue;
                             }
+                        } else {
+                            // A terminal that does not own the window must not
+                            // forward query replies, focus-out, or passive hover.
+                            let mut kept = 0;
+                            if self.owner != Some(client.id) {
+                                for cut in &scan.non_owner_drop {
+                                    self.input.extend(&data[kept..cut.start]);
+                                    kept = cut.end;
+                                }
+                            }
+                            self.input.extend(&data[kept..]);
+                            client.paused = self.input.len() >= INPUT_MAX;
+                            if scan.active {
+                                client.active = Instant::now();
+                            }
+                            if !scan.active || self.owner == Some(client.id) {
+                                continue;
+                            }
+                            Cmd::Active
                         }
-                        self.input.extend(&data[kept..]);
-                        client.paused = self.input.len() >= INPUT_MAX;
-                        if scan.active {
-                            client.active = Instant::now();
-                        }
-                        if !scan.active || self.owner == Some(client.id) {
-                            continue;
-                        }
-                        Cmd::Active
                     }
                     Ok(ClientMsg::Hello { version }) => Cmd::Hello(version),
                     Ok(ClientMsg::Attach(attach)) => Cmd::Attach(attach),
@@ -1496,6 +1689,7 @@ impl Master<'_> {
                         use std::os::unix::ffi::OsStrExt;
                         Cmd::Rename(std::ffi::OsStr::from_bytes(name).to_owned())
                     }
+                    Ok(ClientMsg::TakeOver) => Cmd::TakeOver,
                 },
             };
             self.apply(i, cmd);
@@ -1514,100 +1708,31 @@ impl Master<'_> {
                 });
             }
             Cmd::Attach(attach) => {
-                // For interactive attaches, anchor replay before any
-                // in-progress `CSI 3J` repaint so we never stream half of it
-                // raw or inject `modes.restore()` mid-frame.
-                let total = if attach.dump {
-                    self.ring.total()
-                } else {
-                    self.collecting
-                        .as_ref()
-                        .map_or(self.ring.total(), |c| c.start)
-                };
-                let start = if attach.dump {
-                    match attach.replay {
-                        Replay::None => total,
-                        Replay::Lines(n) => self.ring.lines_back(n),
-                        Replay::Default => {
-                            let want = self
-                                .ring
-                                .history_start()
-                                .max(total.saturating_sub(REPLAY_DEFAULT));
-                            self.ring.mark_from(want).unwrap_or(total)
-                        }
-                    }
-                } else if self.modes.alt_screen() {
-                    // A full-screen program repaints; old output would only
-                    // flash by underneath it.
-                    total
-                } else {
-                    match attach.replay {
-                        Replay::None => total,
-                        Replay::Lines(n) => {
-                            let cap = u64::from(n)
-                                .saturating_mul(1024)
-                                .clamp(REPLAY_DEFAULT, REPLAY_LINES_CAP);
-                            self.ring
-                                .lines_back_bounded(n, self.clear_floor, cap)
-                                .min(total)
-                        }
-                        Replay::Default => {
-                            // If the latest `CSI 3J` repaint is still in the
-                            // ring and not followed by more than REPLAY_DEFAULT
-                            // of extra output, start right at it so `fill` can
-                            // trim it cleanly even when redraw is off.
-                            let latest_repaint = self.repaints.back().copied().filter(|s| {
-                                s.start >= self.ring.history_start()
-                                    && s.start >= self.clear_floor
-                                    && s.end <= total
-                                    && s.end.saturating_sub(s.start) <= COLLECT_MAX_BYTES
-                                    && total.saturating_sub(s.end) <= REPLAY_DEFAULT
-                            });
-                            if let Some(span) = latest_repaint {
-                                span.start
-                            } else {
-                                let want = self
-                                    .ring
-                                    .history_start()
-                                    .max(self.clear_floor)
-                                    .max(total.saturating_sub(REPLAY_DEFAULT))
-                                    .min(total);
-                                if want == self.clear_floor && want >= self.ring.oldest() {
-                                    // `clear_floor` is already a token boundary.
-                                    want
-                                } else {
-                                    self.ring.mark_from(want).unwrap_or(total).min(total)
-                                }
-                            }
-                        }
-                    }
-                };
                 let size = Winsize {
                     ws_row: attach.rows,
                     ws_col: attach.cols,
                     ws_xpixel: attach.xpixel,
                     ws_ypixel: attach.ypixel,
                 };
+                let valid = Some(size).filter(valid_size);
                 let client = &mut self.clients[i];
                 client.readonly = attach.readonly;
                 client.dump = attach.dump;
                 client.full = attach.full;
                 client.replay_pref = attach.replay;
-                client.attach_repaint = !attach.dump;
-                client.pos = start;
-                client.phase = Phase::Replay {
-                    end: total,
-                    resume_at: total,
-                    filter: Filter::queries(),
-                };
-                client.size = Some(size).filter(valid_size);
+                client.redraw_pref = attach.redraw;
+                client.size = valid;
                 client.active = Instant::now();
-                client.settle = !attach.dump && client.version >= VERSION_SETTLED;
+                let client_id = client.id;
                 if attach.dump {
+                    self.begin_stream(i, false);
                     return;
                 }
-                if !attach.readonly {
-                    self.owner = Some(client.id);
+                if !attach.readonly && valid.is_some() {
+                    self.owner = Some(client_id);
+                    // Park mismatched terminals before resizing the pty so they
+                    // never receive output formatted for the new size.
+                    self.sync_parking(valid);
                 }
                 // The creator of a session, attaching while the program's
                 // output is held for it, sees all of it; nothing to repaint.
@@ -1621,30 +1746,9 @@ impl Master<'_> {
                         self.do_redraw(Redraw::Winch, None);
                     }
                 } else {
-                    self.do_redraw(attach.redraw, Some(size));
+                    self.do_redraw(attach.redraw, valid);
                 }
-
-                if !fresh {
-                    let now = Instant::now();
-                    if self.nudge.is_some() {
-                        // Do not stream the throwaway `cols - 1` repaint to
-                        // this client; wait until the real size is restored.
-                        self.clients[i].phase = Phase::WaitNudge {
-                            replay_start: start,
-                            replay_end: total,
-                        };
-                    } else if start < total && self.repaint.is_some() && !self.modes.alt_screen() {
-                        // Give the program a brief window to answer SIGWINCH
-                        // with its own `CSI 3J` repaint before replaying stale
-                        // history that would be wiped immediately anyway.
-                        self.clients[i].phase = Phase::WaitRepaint {
-                            replay_start: start,
-                            replay_end: total,
-                            live_start: total,
-                            deadline: now + WAIT_REPAINT_MAX,
-                        };
-                    }
-                }
+                self.begin_stream(i, fresh);
             }
             Cmd::Detach => {
                 let client = &mut self.clients[i];
@@ -1662,20 +1766,58 @@ impl Master<'_> {
                 // Only the terminal in use sets the size; the others are
                 // remembered for when they are used. Coalesce rapid live
                 // resizes (window drag, mobile keyboard) to avoid repaint storms.
-                if client.attached() && self.owner.is_none_or(|id| id == client.id) {
+                let is_owner = client.attached() && self.owner.is_none_or(|id| id == client.id);
+                if is_owner {
                     self.owner = Some(client.id);
                     if !same_cells(Some(size), self.window()) || self.pending_resize.is_some() {
                         self.pending_resize = Some((size, Instant::now() + RESIZE_DEBOUNCE));
+                    } else {
+                        self.sync_parking(Some(size));
                     }
+                } else if self.pending_resize.is_none() {
+                    self.sync_parking(None);
                 }
             }
             Cmd::Active => {
                 let client = &self.clients[i];
                 if client.may_size() {
                     self.owner = Some(client.id);
-                    let size = client.size;
-                    let window = self.window();
-                    if let Some(size) = size.filter(|s| !same_cells(Some(*s), window)) {
+                    if let Some(size) = client.size {
+                        self.sync_parking(Some(size));
+                        if !same_cells(Some(size), self.window()) {
+                            if self.repaint.is_some()
+                                || self.nudge.is_some()
+                                || self.pending_resize.is_some()
+                            {
+                                self.pending_resize =
+                                    Some((size, Instant::now() + RESIZE_DEBOUNCE));
+                            } else {
+                                self.resize(size);
+                            }
+                        }
+                    }
+                }
+            }
+            Cmd::TakeOver => {
+                if !self.clients[i].may_size() {
+                    return;
+                }
+                let Some(size) = self.clients[i].size else {
+                    return;
+                };
+                let was_parked = matches!(self.clients[i].phase, Phase::Parked);
+                self.clients[i].active = Instant::now();
+                self.owner = Some(self.clients[i].id);
+                self.sync_parking(Some(size));
+                if was_parked {
+                    self.unpark_client(i, true);
+                } else if !same_cells(Some(size), self.window()) {
+                    if self.repaint.is_some()
+                        || self.nudge.is_some()
+                        || self.pending_resize.is_some()
+                    {
+                        self.pending_resize = Some((size, Instant::now() + RESIZE_DEBOUNCE));
+                    } else {
                         self.resize(size);
                     }
                 }
