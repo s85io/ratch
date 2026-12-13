@@ -178,6 +178,8 @@ pub struct Options {
     pub replay: Replay,
     /// Watch without typing: keys are not passed to the program.
     pub readonly: bool,
+    /// Do not trim oversized full-scrollback repaints.
+    pub full: bool,
 }
 
 impl Default for Options {
@@ -191,6 +193,7 @@ impl Default for Options {
             plain: false,
             replay: Replay::Default,
             readonly: false,
+            full: false,
         }
     }
 }
@@ -406,6 +409,7 @@ pub fn attach(names: &Names, session: &Session, mut link: Link, opts: &Options) 
             ypixel,
             readonly: opts.readonly,
             dump: false,
+            full: opts.full,
             redraw: opts.redraw,
         })
     };

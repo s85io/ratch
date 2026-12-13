@@ -568,3 +568,79 @@ fn log_of_a_full_screen_program_is_its_output_not_terminal_set_up() {
         "\x1b[?1049h\x1b[?1000hINSIDE"
     );
 }
+
+#[test]
+fn stale_history_is_skipped_when_attach_triggers_a_3j_repaint() {
+    let home = Home::new("skip_stale");
+    let script = r#"
+trap 'printf "\033[2J\033[3J\033[H\033[?2026hFRESH-SCREEN\r\n\033[?2026l"' WINCH
+printf 'OLD-HISTORY-MARKER\n'
+while :; do sleep 0.01; done
+"#;
+    home.start("s", script);
+    assert!(eventually(SOON, || {
+        std::fs::read(home.file("s.log")).is_ok_and(|log| contains(&log, b"OLD-HISTORY-MARKER"))
+    }));
+    let mut client = Raw::connect(&home, "s");
+    client.send(attach(Replay::Default));
+    let (out, _) = client.collect(SOON, |_, out| contains(out, b"FRESH-SCREEN"));
+    assert!(
+        !contains(&out, b"OLD-HISTORY-MARKER"),
+        "stale history before 3J repaint was still sent: {:?}",
+        String::from_utf8_lossy(&out)
+    );
+}
+
+#[test]
+fn a_slow_client_catching_up_after_ring_wrap_lands_on_the_latest_repaint() {
+    let home = Home::new("skip_repaint");
+    // Emit 12 full 3J repaints (~450 kB each = ~5.4 MB > 4 MB ring), then idle.
+    let script = r#"
+read go
+f=1
+while [ $f -le 12 ]; do
+    printf '\033[?2026h\033[H\033[2J\033[3J'
+    printf 'FRAME-%02d-HEAD\r\n' "$f"
+    head -c 450000 /dev/zero | tr '\0' x
+    printf '\r\nFRAME-%02d-TAIL\r\n\033[?2026l' "$f"
+    f=$((f + 1))
+done
+echo DONE > "$1"
+sleep 1000
+"#;
+    let done = home.0.join("done");
+    let out = home.ratch(&[
+        "start",
+        "s",
+        "sh",
+        "-c",
+        script,
+        "_",
+        done.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", text(&out));
+
+    let mut slow = Raw::connect(&home, "s");
+    slow.send(attach(Replay::None));
+    slow.send(ClientMsg::Input(b"\n"));
+    // Do not read from `slow` until all 12 repaints have overflowed the ring.
+    assert!(eventually(Duration::from_secs(30), || done.exists()));
+
+    let mut saw_skipped = false;
+    let mut collected = Vec::new();
+    let deadline = Instant::now() + SOON;
+    while Instant::now() < deadline && !contains(&collected, b"FRAME-12-TAIL") {
+        match slow.next(Duration::from_secs(2)) {
+            Ev::Skipped => saw_skipped = true,
+            Ev::Output(data) => collected.extend_from_slice(&data),
+            Ev::Closed | Ev::Quiet => break,
+            _ => {}
+        }
+    }
+    assert!(saw_skipped, "expected client to fall behind the ring");
+    assert!(
+        contains(&collected, b"FRAME-12-TAIL"),
+        "slow client missed the bottom of the latest repaint (len={})",
+        collected.len()
+    );
+}

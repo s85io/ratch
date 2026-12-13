@@ -6,6 +6,7 @@ pub mod filter;
 pub mod input;
 pub mod modes;
 pub mod parser;
+pub mod repaint;
 
 pub use filter::Filter;
 pub use modes::Modes;

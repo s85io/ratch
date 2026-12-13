@@ -138,6 +138,10 @@ impl Cli {
                     self.opts.readonly = true;
                     continue;
                 }
+                b"-full" => {
+                    self.opts.full = true;
+                    continue;
+                }
                 [b'-', ..] => {
                     let option = String::from_utf8_lossy(&letters).into_owned();
                     return Err(self.fail(&format!("Invalid option '-{option}'")));
@@ -780,6 +784,7 @@ Options:
   -e <char>    Detach character (default: ^\\)
   -E           No detach character
   -n <lines>   History to show on attach (default: last 128k; 0: none)
+  --full       Do not trim oversized full-scrollback repaints
   --ro         Attach read-only: watch without typing
   -R <method>  Before attaching: none | clear (wipe screen and scrollback)
   -r <method>  Ask the program to redraw by: none | ctrl_l | winch

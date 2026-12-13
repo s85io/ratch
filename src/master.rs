@@ -28,13 +28,16 @@ use crate::proto::{
 use crate::ring::Ring;
 use crate::session::{Info, Lock, Names, Probe, Session, SockId};
 use crate::sys::{self, signal, PollFd, PollFlags, Signals, Winsize};
-use crate::vt::{input, Filter, Modes, Parser, Token};
+use crate::vt::{input, repaint, Filter, Modes, Parser, Token};
 
 /// Output kept in memory. Independent of the log: a session without a log
 /// still has history to show.
-pub const RING_SIZE: usize = 1 << 20;
+pub const RING_SIZE: usize = 4 << 20;
 /// History shown to a client that does not ask for a specific amount.
 pub const REPLAY_DEFAULT: u64 = 128 * 1024;
+/// Upper bound on bytes scanned back for `-n <lines>` on interactive attach
+/// when a program moves the cursor without newlines.
+const REPLAY_LINES_CAP: u64 = 512 * 1024;
 /// Keyboard input waiting for the program to read it.
 const INPUT_MAX: usize = 64 * 1024;
 const MAX_CLIENTS: usize = 64;
@@ -56,6 +59,17 @@ const REPAINT_MIN: Duration = Duration::from_millis(30);
 const REPAINT_MAX: Duration = Duration::from_millis(500);
 /// Silence that says the program has finished drawing.
 const QUIET: Duration = Duration::from_millis(40);
+/// Coalesce rapid live window resizes (window drag, mobile keyboard) so a
+/// TUI program repaints once for the final size instead of ten times.
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(100);
+/// Silence that ends a non-synchronized `CSI 3J` repaint burst.
+const COLLECT_QUIET: Duration = Duration::from_millis(35);
+/// Upper bounds on holding output while collecting a `CSI 3J` repaint.
+const COLLECT_MAX_TIME: Duration = Duration::from_millis(800);
+const COLLECT_MAX_BYTES: u64 = 2 << 20;
+/// How long an attaching client waits to see if the program answers SIGWINCH
+/// with its own `CSI 3J` repaint before falling back to replaying history.
+const WAIT_REPAINT_MAX: Duration = Duration::from_millis(150);
 
 pub struct Config {
     pub names: Names,
@@ -139,12 +153,56 @@ impl Log {
     }
 }
 
+/// A completed primary-screen `CSI 3J` repaint stored in the ring.
+#[derive(Clone, Copy, Debug)]
+struct RepaintSpan {
+    start: u64,
+    end: u64,
+}
+
+/// A primary-screen `CSI 3J` repaint currently being written by the program.
+struct Collecting {
+    start: u64,
+    /// Wrapped in synchronized output (`?2026h`); ends on `?2026l`.
+    in_sync: bool,
+    since: Instant,
+    last_data: Instant,
+}
+
+impl Collecting {
+    fn due(&self) -> Instant {
+        let cap = self.since + COLLECT_MAX_TIME;
+        if self.in_sync {
+            cap
+        } else {
+            (self.last_data + COLLECT_QUIET).min(cap)
+        }
+    }
+}
+
 enum Phase {
     /// Connected, not receiving output.
     Idle,
-    /// Receiving history up to `end`, with terminal queries removed.
+    /// Waiting for a same-size `Nudge` (`cols - 1`) to finish so the
+    /// throwaway narrower repaint is not sent to this client.
+    WaitNudge {
+        replay_start: u64,
+        replay_end: u64,
+    },
+    /// Waiting briefly after attach to see if the program answers SIGWINCH
+    /// with a `CSI 3J` full repaint (which would immediately wipe replayed
+    /// history).
+    WaitRepaint {
+        replay_start: u64,
+        replay_end: u64,
+        live_start: u64,
+        deadline: Instant,
+    },
+    /// Receiving history up to `end`, with terminal queries removed, then
+    /// resuming live output at `resume_at`.
     Replay {
         end: u64,
+        resume_at: u64,
         filter: Filter,
     },
     Live,
@@ -172,6 +230,13 @@ struct Client {
     readonly: bool,
     /// Wants the bytes only, with no terminal set-up around them.
     dump: bool,
+    /// Client asked not to trim oversized `CSI 3J` repaints.
+    full: bool,
+    /// Replay setting from the latest attach, used to size the initial
+    /// trimmed repaint (`-n 0` / `-n N` / default).
+    replay_pref: Replay,
+    /// True until the initial attach repaint has been delivered or settled.
+    attach_repaint: bool,
     /// Its input did not fit; not read again until the program catches up.
     paused: bool,
     /// The other side hung up; kept only until its last frames are handled.
@@ -198,6 +263,9 @@ impl Client {
             greeted: false,
             readonly: false,
             dump: false,
+            full: false,
+            replay_pref: Replay::Default,
+            attach_repaint: false,
             paused: false,
             eof: false,
             closing: false,
@@ -243,10 +311,34 @@ impl Client {
         self.out_at = 0;
     }
 
+    fn trim_limits(&self) -> repaint::Limits {
+        let rows = self.size.map_or(24, |s| s.ws_row);
+        if self.attach_repaint {
+            match self.replay_pref {
+                Replay::None => repaint::Limits::viewport_only(rows),
+                Replay::Lines(n) => repaint::Limits::for_lines(rows, n),
+                Replay::Default => repaint::Limits::for_rows(rows),
+            }
+        } else {
+            repaint::Limits::for_rows(rows)
+        }
+    }
+
     /// This client fell off the back of the ring. Move it to a point where
     /// the stream can be picked up, and say what happened.
-    fn skip(&mut self, ring: &Ring, modes: &Modes, ground: bool) {
-        self.pos = if ground {
+    fn skip(&mut self, ring: &Ring, modes: &Modes, ground: bool, repaints: &VecDeque<RepaintSpan>) {
+        // If a recent complete primary-screen repaint is still in the ring,
+        // land on it rather than jumping past the bottom of the screen.
+        let latest_repaint = (!self.dump && !modes.alt_screen())
+            .then(|| {
+                repaints.back().copied().filter(|s| {
+                    s.start >= ring.oldest() && ring.total().saturating_sub(s.end) <= REPLAY_DEFAULT
+                })
+            })
+            .flatten();
+        self.pos = if let Some(span) = latest_repaint {
+            span.start
+        } else if ground {
             ring.total()
         } else {
             ring.last_mark()
@@ -273,17 +365,37 @@ impl Client {
     }
 
     /// Turn ring bytes this client is owed into frames, up to a limit.
-    fn fill(&mut self, ring: &Ring, modes: &Modes, ground: bool) {
+    fn fill(
+        &mut self,
+        ring: &Ring,
+        modes: &Modes,
+        ground: bool,
+        live_limit: u64,
+        repaints: &VecDeque<RepaintSpan>,
+    ) {
+        // Record whether the socket was already backed up *before* this pass
+        // encodes new frames, so fast clients are never mistaken for slow ones.
+        let was_backlogged = self.has_output();
         while self.out.len() - self.out_at < OUT_HIGH {
             let limit = match &self.phase {
-                Phase::Idle => return,
+                Phase::Idle | Phase::WaitNudge { .. } | Phase::WaitRepaint { .. } => return,
                 Phase::Replay { end, .. } => *end,
-                Phase::Live => ring.total(),
+                Phase::Live => {
+                    if self.dump {
+                        ring.total()
+                    } else {
+                        live_limit
+                    }
+                }
             };
             if self.pos >= limit {
-                let Phase::Replay { filter, .. } = &mut self.phase else {
+                let Phase::Replay {
+                    resume_at, filter, ..
+                } = &mut self.phase
+                else {
                     return;
                 };
+                let resume_at = *resume_at;
                 // History is done. Release what the filter held back, bring
                 // the terminal into the program's modes, and go live.
                 let mut tail = Vec::new();
@@ -293,17 +405,82 @@ impl Client {
                 }
                 self.send(ServerMsg::Output(&tail));
                 self.send(ServerMsg::ReplayEnd);
+                self.pos = resume_at;
                 self.phase = Phase::Live;
                 continue;
             }
+            if ring.read(self.pos).is_none() {
+                self.skip(ring, modes, ground, repaints);
+                continue;
+            }
+
+            // If this interactive client has fallen behind multiple complete
+            // `CSI 3J` repaints, jump straight to the latest one: everything
+            // earlier would be wiped as soon as it arrived anyway.
+            if !self.dump && !self.full && !modes.alt_screen() && matches!(self.phase, Phase::Live)
+            {
+                let mut count = 0usize;
+                let mut latest = None;
+                for &s in repaints {
+                    if s.start > self.pos && s.end <= limit {
+                        count += 1;
+                        latest = Some(s);
+                    }
+                }
+                if let Some(latest) = latest {
+                    if count >= 2 || (was_backlogged && latest.start - self.pos > OUT_HIGH as u64) {
+                        // Close any half-sent sequence or synchronized update
+                        // and restore terminal modes before jumping over
+                        // superseded frames.
+                        let mut resume = b"\x18\x1b\\\x1b[?2026l".to_vec();
+                        modes.restore(&mut resume);
+                        self.send(ServerMsg::Output(&resume));
+                        self.pos = latest.start;
+                    }
+                }
+            }
+
+            // When positioned at the start of a completed `CSI 3J` repaint,
+            // deliver a trimmed tail unless the client asked for `--full`.
+            if !self.dump && !self.full {
+                if let Some(span) = repaints
+                    .iter()
+                    .copied()
+                    .find(|s| s.start == self.pos && s.end <= limit)
+                {
+                    if let Some(raw) = ring.read_range(span.start, span.end) {
+                        if let Some(trimmed) = repaint::trim(&raw, self.trim_limits()) {
+                            self.pos = span.end;
+                            self.attach_repaint = false;
+                            if let Phase::Replay { filter, .. } = &mut self.phase {
+                                let mut kept = Vec::with_capacity(trimmed.len());
+                                filter.feed(&trimmed, &mut kept);
+                                ServerMsg::Output(&kept).encode(&mut self.out);
+                            } else {
+                                ServerMsg::Output(&trimmed).encode(&mut self.out);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
             let Some(chunk) = ring.read(self.pos) else {
-                self.skip(ring, modes, ground);
+                self.skip(ring, modes, ground, repaints);
                 continue;
             };
-            let len = chunk
-                .len()
-                .min((limit - self.pos) as usize)
-                .min(MAX_PAYLOAD);
+            // Stop at the start of an upcoming completed repaint so the next
+            // iteration can consider trimming it cleanly.
+            let next_repaint = (!self.dump && !self.full)
+                .then(|| {
+                    repaints
+                        .iter()
+                        .find(|s| s.start > self.pos && s.end <= limit)
+                        .map(|s| s.start)
+                })
+                .flatten();
+            let stop = next_repaint.map_or(limit, |s| limit.min(s));
+            let len = chunk.len().min((stop - self.pos) as usize).min(MAX_PAYLOAD);
             let chunk = &chunk[..len];
             self.pos += len as u64;
             if let Phase::Replay { filter, .. } = &mut self.phase {
@@ -392,6 +569,18 @@ struct Master<'a> {
     nudge: Option<Nudge>,
     /// Waiting for the program to repaint at the size it now has.
     repaint: Option<Watch>,
+    /// A live resize waiting for rapid changes to settle before sending SIGWINCH.
+    pending_resize: Option<(Winsize, Instant)>,
+    /// Offset of the last primary-screen scrollback clear (`CSI 3J` / `ESC c`).
+    clear_floor: u64,
+    /// Whether the program is currently inside a synchronized update (`?2026h`).
+    sync_open: bool,
+    /// Start offset of a contiguous wipe header (`?2026h` / `2J` / `3J` / `H`).
+    wipe_prefix_start: Option<u64>,
+    /// In-progress `CSI 3J` repaint being held briefly before trimming.
+    collecting: Option<Collecting>,
+    /// Completed `CSI 3J` repaints still present in `ring`.
+    repaints: VecDeque<RepaintSpan>,
     /// The client whose terminal's size the window has: the one used last.
     owner: Option<u64>,
     next_id: u64,
@@ -613,6 +802,12 @@ pub fn run(session: Session, cfg: &Config) -> i32 {
         },
         nudge: None,
         repaint: None,
+        pending_resize: None,
+        clear_floor: 0,
+        sync_open: false,
+        wipe_prefix_start: None,
+        collecting: None,
+        repaints: VecDeque::new(),
         owner: None,
         next_id: 0,
         first_attach: cfg.wait_attach.then(|| Instant::now() + FIRST_ATTACH),
@@ -681,11 +876,39 @@ impl Master<'_> {
             }
             let nudge = self.nudge.as_ref().map(|n| n.watch.due());
             let repaint = self.repaint.as_ref().map(Watch::due);
-            let timeout = [self.first_attach, self.drain_until, nudge, repaint]
-                .into_iter()
-                .flatten()
-                .map(|t| t.saturating_duration_since(Instant::now()).as_millis() as u32 + 1)
+            let pending_resize = self.pending_resize.map(|(_, due)| due);
+            let collecting = self.collecting.as_ref().map(Collecting::due);
+            let wait_repaint = self
+                .clients
+                .iter()
+                .filter_map(|c| match c.phase {
+                    Phase::WaitRepaint {
+                        live_start,
+                        deadline,
+                        ..
+                    } if !self
+                        .collecting
+                        .as_ref()
+                        .is_some_and(|col| col.start >= live_start) =>
+                    {
+                        Some(deadline)
+                    }
+                    _ => None,
+                })
                 .min();
+            let timeout = [
+                self.first_attach,
+                self.drain_until,
+                nudge,
+                repaint,
+                pending_resize,
+                collecting,
+                wait_repaint,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|t| t.saturating_duration_since(Instant::now()).as_millis() as u32 + 1)
+            .min();
 
             let mut fds = Vec::with_capacity(self.clients.len() + 3);
             fds.push(PollFd::from_borrowed_fd(self.signals.fd(), PollFlags::IN));
@@ -742,14 +965,103 @@ impl Master<'_> {
         }
     }
 
-    /// Move a repaint along: put the real size back after a nudge, and see
-    /// whether the program has finished drawing.
+    /// Release any clients waiting for a same-size nudge to finish so they
+    /// start live output after the throwaway narrower repaint.
+    fn release_nudge_waiters(&mut self, now: Instant) {
+        let live_start = self.ring.total();
+        let alt = self.modes.alt_screen();
+        let pty_open = self.pty_open;
+        for client in &mut self.clients {
+            let Phase::WaitNudge {
+                replay_start,
+                replay_end,
+            } = client.phase
+            else {
+                continue;
+            };
+            if pty_open && !alt && replay_start < replay_end {
+                client.phase = Phase::WaitRepaint {
+                    replay_start,
+                    replay_end,
+                    live_start,
+                    deadline: now + WAIT_REPAINT_MAX,
+                };
+            } else {
+                client.pos = replay_start;
+                client.phase = Phase::Replay {
+                    end: replay_end,
+                    // If the program already exited during a nudge, do not skip
+                    // its parting output.
+                    resume_at: if pty_open { live_start } else { replay_end },
+                    filter: Filter::queries(),
+                };
+            }
+        }
+    }
+
+    /// Move a repaint along: fire debounced resizes, put the real size back
+    /// after a nudge, finalize collected `CSI 3J` repaints, and see whether
+    /// the program has finished drawing.
     fn watch_repaint(&mut self) {
         let now = Instant::now();
+        if self.pending_resize.is_some_and(|(_, due)| now >= due) {
+            if let Some((size, _)) = self.pending_resize.take() {
+                if self.nudge.is_some() || !same_cells(Some(size), sys::winsize_of(&self.pty)) {
+                    self.resize(size);
+                    self.repaint = Some(Watch::new(REPAINT_MIN, REPAINT_MAX));
+                }
+            }
+        }
+        if !self.pty_open {
+            if let Some(c) = self.collecting.take() {
+                if !c.in_sync {
+                    let end = self.ring.total();
+                    if end > c.start {
+                        self.repaints.push_back(RepaintSpan {
+                            start: c.start,
+                            end,
+                        });
+                    }
+                }
+            }
+            self.nudge = None;
+            self.repaint = None;
+            self.pending_resize = None;
+            self.release_nudge_waiters(now);
+            return;
+        }
+        if let Some(c) = &self.collecting {
+            if now >= c.since + COLLECT_MAX_TIME {
+                // Too slow to be a single repaint (e.g. `clear && cmd`): drop
+                // collection and let raw bytes flow without further delay.
+                self.collecting = None;
+            } else if !c.in_sync && now >= c.last_data + COLLECT_QUIET {
+                let start = c.start;
+                self.collecting = None;
+                let end = self.ring.total();
+                if end > start {
+                    self.repaints.push_back(RepaintSpan { start, end });
+                }
+            }
+        }
         if self.nudge.as_ref().is_some_and(|n| now >= n.watch.due()) {
             if let Some(nudge) = self.nudge.take() {
+                // Finalize a completed non-sync nudge repaint (never a partial
+                // sync frame) before asking for the real-size repaint.
+                if let Some(c) = self.collecting.take() {
+                    if !c.in_sync {
+                        let end = self.ring.total();
+                        if end > c.start {
+                            self.repaints.push_back(RepaintSpan {
+                                start: c.start,
+                                end,
+                            });
+                        }
+                    }
+                }
                 let _ = sys::set_winsize(&self.pty, nudge.size);
                 self.repaint = Some(Watch::new(REPAINT_MIN, REPAINT_MAX));
+                self.release_nudge_waiters(now);
             }
         }
         if self.repaint.as_ref().is_some_and(|w| now >= w.due()) {
@@ -762,8 +1074,11 @@ impl Master<'_> {
         self.find_owner();
     }
 
-    /// The size the window has, or will have once a nudge is over.
+    /// The size the window has, or will have once a pending resize or nudge is over.
     fn window(&self) -> Option<Winsize> {
+        if let Some((size, _)) = self.pending_resize {
+            return Some(size);
+        }
         match &self.nudge {
             Some(nudge) => Some(nudge.size),
             None => sys::winsize_of(&self.pty),
@@ -805,14 +1120,60 @@ impl Master<'_> {
             self.handle_frames(i);
         }
         let ground = self.parser.is_ground();
-        let still = self.nudge.is_none() && self.repaint.is_none();
+        let now = Instant::now();
         let total = self.ring.total();
+        let live_limit = self.collecting.as_ref().map_or(total, |c| c.start);
+        let still = self.nudge.is_none()
+            && self.repaint.is_none()
+            && self.collecting.is_none()
+            && self.pending_resize.is_none();
         for client in &mut self.clients {
+            // Decide whether a client waiting on an attach repaint can skip
+            // redundant history (the program already wiped screen & scrollback)
+            // or should proceed with normal history replay.
+            if let Phase::WaitRepaint {
+                replay_start,
+                replay_end,
+                live_start,
+                deadline,
+            } = client.phase
+            {
+                let fresh_wipe = self
+                    .repaints
+                    .iter()
+                    .copied()
+                    .find(|s| s.start >= live_start);
+                if let Some(span) = fresh_wipe {
+                    // Program cleared scrollback itself; skip stale replay and
+                    // land straight on the new (trimmed) repaint.
+                    client.pos = span.start;
+                    client.phase = Phase::Replay {
+                        end: span.start,
+                        resume_at: span.start,
+                        filter: Filter::queries(),
+                    };
+                } else {
+                    let collecting_fresh = self
+                        .collecting
+                        .as_ref()
+                        .is_some_and(|c| c.start >= live_start);
+                    if !collecting_fresh
+                        && (!self.pty_open || now >= deadline || self.repaint.is_none())
+                    {
+                        client.pos = replay_start;
+                        client.phase = Phase::Replay {
+                            end: replay_end,
+                            resume_at: live_start,
+                            filter: Filter::queries(),
+                        };
+                    }
+                }
+            }
             // Prepare and write in turns until the client is caught up or
             // its socket is full; stopping earlier would leave it waiting
             // for an event that is not coming.
             loop {
-                client.fill(&self.ring, &self.modes, ground);
+                client.fill(&self.ring, &self.modes, ground, live_limit, &self.repaints);
                 if !client.has_output() {
                     break;
                 }
@@ -822,11 +1183,13 @@ impl Master<'_> {
                 }
             }
             // The program has drawn, and the terminal has been sent it all.
-            if client.settle && still && matches!(client.phase, Phase::Live) && client.pos >= total
-            {
-                client.settle = false;
-                client.send(ServerMsg::Settled);
-                client.flush();
+            if still && matches!(client.phase, Phase::Live) && client.pos >= total {
+                client.attach_repaint = false;
+                if client.settle {
+                    client.settle = false;
+                    client.send(ServerMsg::Settled);
+                    client.flush();
+                }
             }
             if client.closing && !client.has_output() {
                 client.dead = true;
@@ -882,6 +1245,7 @@ impl Master<'_> {
 
     fn on_output(&mut self, data: &[u8]) {
         let base = self.ring.total();
+        let now = Instant::now();
         debug_assert_eq!(self.parsed + self.parser.pending() as u64, base);
         self.ring.push(data);
 
@@ -889,20 +1253,131 @@ impl Master<'_> {
             parser,
             modes,
             parsed,
+            clear_floor,
+            sync_open,
+            wipe_prefix_start,
+            collecting,
+            repaints,
             ..
         } = self;
         let mut at = *parsed;
         let mut cut = None;
         parser.feed(data, |token| {
+            let tok_start = at;
+            let tok_end = at + token.raw().len() as u64;
             modes.apply(&token);
+
+            if let Token::Esc {
+                inter: [],
+                fin: b'c',
+                ..
+            } = token
+            {
+                *sync_open = false;
+                if !modes.alt_screen() {
+                    *clear_floor = (*clear_floor).max(tok_start);
+                }
+            }
+
+            if let Token::Csi(csi) = token {
+                if csi.private == b'?' && csi.inter == 0 && csi.fin == b'h' {
+                    if csi.params().any(|p| p == 2026) {
+                        *sync_open = true;
+                        // `agy` sends `2J 3J H` immediately before `?2026h`.
+                        if let Some(c) = collecting.as_mut() {
+                            if wipe_prefix_start.is_some() {
+                                c.in_sync = true;
+                            }
+                        }
+                    }
+                } else if csi.private == b'?'
+                    && csi.inter == 0
+                    && csi.fin == b'l'
+                    && csi.params().any(|p| p == 2026)
+                {
+                    *sync_open = false;
+                    if collecting.as_ref().is_some_and(|c| c.in_sync) {
+                        if let Some(c) = collecting.take() {
+                            if tok_end > c.start {
+                                repaints.push_back(RepaintSpan {
+                                    start: c.start,
+                                    end: tok_end,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            if modes.alt_screen() {
+                *collecting = None;
+            } else if repaint::is_erase_scrollback(&token) {
+                // Only include an earlier wipe header if no live client could
+                // already have consumed past it (i.e. it arrived in this read).
+                let span_start = wipe_prefix_start
+                    .filter(|&p| p >= base)
+                    .unwrap_or(tok_start);
+                match collecting.as_mut() {
+                    // Already inside a synchronized repaint: keep its original
+                    // start (`?2026h`) and `clear_floor` since `trim()` slices
+                    // from the last `3J`.
+                    Some(prev) if prev.in_sync => {
+                        prev.last_data = now;
+                    }
+                    Some(prev) => {
+                        *clear_floor = (*clear_floor).max(span_start);
+                        let prev_start = prev.start;
+                        if span_start > prev_start {
+                            repaints.push_back(RepaintSpan {
+                                start: prev_start,
+                                end: span_start,
+                            });
+                        }
+                        *collecting = Some(Collecting {
+                            start: span_start,
+                            in_sync: *sync_open,
+                            since: now,
+                            last_data: now,
+                        });
+                    }
+                    None => {
+                        *clear_floor = (*clear_floor).max(span_start);
+                        *collecting = Some(Collecting {
+                            start: span_start,
+                            in_sync: *sync_open,
+                            since: now,
+                            last_data: now,
+                        });
+                    }
+                }
+            }
+
+            if repaint::is_wipe_header(&token) {
+                if wipe_prefix_start.is_none_or(|p| p < base) {
+                    *wipe_prefix_start = Some(tok_start);
+                }
+            } else {
+                *wipe_prefix_start = None;
+            }
+
             if let Token::Text(text) = token {
                 if let Some(i) = text.iter().rposition(|&b| b == b'\n') {
                     cut = Some(at + i as u64 + 1);
                 }
             }
-            at += token.raw().len() as u64;
+            at = tok_end;
         });
         *parsed = at;
+        if let Some(c) = self.collecting.as_mut() {
+            c.last_data = now;
+            if self.ring.total().saturating_sub(c.start) > COLLECT_MAX_BYTES {
+                self.collecting = None;
+            }
+        }
+        let oldest = self.ring.oldest();
+        while self.repaints.front().is_some_and(|s| s.start < oldest) {
+            self.repaints.pop_front();
+        }
         if let Some(cut) = cut {
             self.ring.mark(cut);
         }
@@ -910,7 +1385,6 @@ impl Master<'_> {
             self.ring.mark(self.ring.total());
         }
 
-        let now = Instant::now();
         if let Some(nudge) = self.nudge.as_mut() {
             nudge.watch.heard = Some(now);
         }
@@ -1040,15 +1514,19 @@ impl Master<'_> {
                 });
             }
             Cmd::Attach(attach) => {
-                let total = self.ring.total();
-                let start = if self.modes.alt_screen() && !attach.dump {
-                    // A full-screen program repaints; old output would only
-                    // flash by underneath it.
-                    total
+                // For interactive attaches, anchor replay before any
+                // in-progress `CSI 3J` repaint so we never stream half of it
+                // raw or inject `modes.restore()` mid-frame.
+                let total = if attach.dump {
+                    self.ring.total()
                 } else {
+                    self.collecting
+                        .as_ref()
+                        .map_or(self.ring.total(), |c| c.start)
+                };
+                let start = if attach.dump {
                     match attach.replay {
                         Replay::None => total,
-                        // After a newline, which is as safe as a mark.
                         Replay::Lines(n) => self.ring.lines_back(n),
                         Replay::Default => {
                             let want = self
@@ -1056,6 +1534,51 @@ impl Master<'_> {
                                 .history_start()
                                 .max(total.saturating_sub(REPLAY_DEFAULT));
                             self.ring.mark_from(want).unwrap_or(total)
+                        }
+                    }
+                } else if self.modes.alt_screen() {
+                    // A full-screen program repaints; old output would only
+                    // flash by underneath it.
+                    total
+                } else {
+                    match attach.replay {
+                        Replay::None => total,
+                        Replay::Lines(n) => {
+                            let cap = u64::from(n)
+                                .saturating_mul(1024)
+                                .clamp(REPLAY_DEFAULT, REPLAY_LINES_CAP);
+                            self.ring
+                                .lines_back_bounded(n, self.clear_floor, cap)
+                                .min(total)
+                        }
+                        Replay::Default => {
+                            // If the latest `CSI 3J` repaint is still in the
+                            // ring and not followed by more than REPLAY_DEFAULT
+                            // of extra output, start right at it so `fill` can
+                            // trim it cleanly even when redraw is off.
+                            let latest_repaint = self.repaints.back().copied().filter(|s| {
+                                s.start >= self.ring.history_start()
+                                    && s.start >= self.clear_floor
+                                    && s.end <= total
+                                    && s.end.saturating_sub(s.start) <= COLLECT_MAX_BYTES
+                                    && total.saturating_sub(s.end) <= REPLAY_DEFAULT
+                            });
+                            if let Some(span) = latest_repaint {
+                                span.start
+                            } else {
+                                let want = self
+                                    .ring
+                                    .history_start()
+                                    .max(self.clear_floor)
+                                    .max(total.saturating_sub(REPLAY_DEFAULT))
+                                    .min(total);
+                                if want == self.clear_floor && want >= self.ring.oldest() {
+                                    // `clear_floor` is already a token boundary.
+                                    want
+                                } else {
+                                    self.ring.mark_from(want).unwrap_or(total).min(total)
+                                }
+                            }
                         }
                     }
                 };
@@ -1068,9 +1591,13 @@ impl Master<'_> {
                 let client = &mut self.clients[i];
                 client.readonly = attach.readonly;
                 client.dump = attach.dump;
+                client.full = attach.full;
+                client.replay_pref = attach.replay;
+                client.attach_repaint = !attach.dump;
                 client.pos = start;
                 client.phase = Phase::Replay {
                     end: total,
+                    resume_at: total,
                     filter: Filter::queries(),
                 };
                 client.size = Some(size).filter(valid_size);
@@ -1096,11 +1623,34 @@ impl Master<'_> {
                 } else {
                     self.do_redraw(attach.redraw, Some(size));
                 }
+
+                if !fresh {
+                    let now = Instant::now();
+                    if self.nudge.is_some() {
+                        // Do not stream the throwaway `cols - 1` repaint to
+                        // this client; wait until the real size is restored.
+                        self.clients[i].phase = Phase::WaitNudge {
+                            replay_start: start,
+                            replay_end: total,
+                        };
+                    } else if start < total && self.repaint.is_some() && !self.modes.alt_screen() {
+                        // Give the program a brief window to answer SIGWINCH
+                        // with its own `CSI 3J` repaint before replaying stale
+                        // history that would be wiped immediately anyway.
+                        self.clients[i].phase = Phase::WaitRepaint {
+                            replay_start: start,
+                            replay_end: total,
+                            live_start: total,
+                            deadline: now + WAIT_REPAINT_MAX,
+                        };
+                    }
+                }
             }
             Cmd::Detach => {
                 let client = &mut self.clients[i];
                 client.phase = Phase::Idle;
                 client.settle = false;
+                client.attach_repaint = false;
                 self.find_owner();
             }
             Cmd::Resize(size) => {
@@ -1110,10 +1660,13 @@ impl Master<'_> {
                 }
                 client.size = Some(size);
                 // Only the terminal in use sets the size; the others are
-                // remembered for when they are used.
+                // remembered for when they are used. Coalesce rapid live
+                // resizes (window drag, mobile keyboard) to avoid repaint storms.
                 if client.attached() && self.owner.is_none_or(|id| id == client.id) {
                     self.owner = Some(client.id);
-                    self.resize(size);
+                    if !same_cells(Some(size), self.window()) || self.pending_resize.is_some() {
+                        self.pending_resize = Some((size, Instant::now() + RESIZE_DEBOUNCE));
+                    }
                 }
             }
             Cmd::Active => {
@@ -1145,6 +1698,9 @@ impl Master<'_> {
             }
             Cmd::Clear => {
                 self.ring.clear_history();
+                self.clear_floor = self.ring.total();
+                self.repaints.clear();
+                self.collecting = None;
                 if let Some(log) = self.log.as_mut() {
                     log.truncate();
                 }
@@ -1175,7 +1731,11 @@ impl Master<'_> {
     fn resize(&mut self, size: Winsize) {
         if size.ws_row > 0 && size.ws_col > 0 {
             // A size asked for outright replaces one still to be put back.
-            self.nudge = None;
+            self.pending_resize = None;
+            let had_nudge = self.nudge.take().is_some();
+            if had_nudge {
+                self.release_nudge_waiters(Instant::now());
+            }
             let _ = sys::set_winsize(&self.pty, size);
         }
     }
@@ -1215,6 +1775,7 @@ impl Master<'_> {
                 self.repaint = Some(Watch::new(REPAINT_MIN, REPAINT_MAX));
             }
             Redraw::Winch | Redraw::Unspec => {
+                self.pending_resize = None;
                 let narrower = Winsize {
                     ws_col: if size.ws_col > 1 {
                         size.ws_col - 1

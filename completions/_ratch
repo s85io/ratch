@@ -30,6 +30,7 @@ _ratch() {
         '-e[detach character]:character:'
         '-E[no detach character]'
         '-n[history to show on attach]:lines:'
+        '--full[do not trim oversized full-scrollback repaints]'
         '--ro[attach read-only]'
         '-R[before attaching]:method:(none clear)'
         '-r[redraw method]:method:(none ctrl_l winch)'

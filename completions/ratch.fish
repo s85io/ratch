@@ -34,6 +34,7 @@ complete -c ratch -n "__fish_seen_subcommand_from log tail rm" -a "(__ratch_all_
 complete -c ratch -s e -x -d "Detach character"
 complete -c ratch -s E -d "No detach character"
 complete -c ratch -s n -x -d "History to show on attach"
+complete -c ratch -l full -d "Do not trim oversized full-scrollback repaints"
 complete -c ratch -l ro -d "Attach read-only"
 complete -c ratch -s R -x -a "none clear" -d "Before attaching"
 complete -c ratch -s r -x -a "none ctrl_l winch" -d "Redraw method"

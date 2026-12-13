@@ -83,6 +83,22 @@ impl Ring {
         Some(&self.buf[at..at + len])
     }
 
+    /// Copy the range `[from..to]` out of the ring, across any wrap.
+    /// `None` if `from` has been overwritten or the bounds are invalid.
+    pub fn read_range(&self, mut from: u64, to: u64) -> Option<Vec<u8>> {
+        if from > to || from < self.oldest() || to > self.total {
+            return None;
+        }
+        let mut out = Vec::with_capacity((to - from) as usize);
+        while from < to {
+            let chunk = self.read(from)?;
+            let take = chunk.len().min((to - from) as usize);
+            out.extend_from_slice(&chunk[..take]);
+            from += take as u64;
+        }
+        Some(out)
+    }
+
     /// Record that the stream may be cut at `offset`.
     pub fn mark(&mut self, offset: u64) {
         debug_assert!(offset <= self.total);
@@ -125,6 +141,37 @@ impl Ring {
             at -= 1;
         }
         start
+    }
+
+    /// Offset where the last `lines` lines of history begin, never going
+    /// earlier than `floor` or more than `max_bytes` back from `total`.
+    pub fn lines_back_bounded(&self, lines: u32, floor: u64, max_bytes: u64) -> u64 {
+        let base = self.history_start().max(floor).min(self.total);
+        let start = base.max(self.total.saturating_sub(max_bytes));
+        if lines == 0 {
+            return self.total;
+        }
+        let mut seen = 0;
+        let mut at = self.total;
+        if at > start && self.byte(at - 1) == b'\n' {
+            at -= 1;
+        }
+        while at > start {
+            if self.byte(at - 1) == b'\n' {
+                seen += 1;
+                if seen == lines {
+                    return at;
+                }
+            }
+            at -= 1;
+        }
+        if start > base {
+            // Stopped at the byte cap rather than a newline: align to a safe
+            // token/UTF-8 cut so we never slice mid-sequence.
+            self.mark_from(start).unwrap_or(self.total)
+        } else {
+            start
+        }
     }
 
     fn byte(&self, offset: u64) -> u8 {
@@ -241,5 +288,32 @@ mod tests {
         assert_eq!(ring.lines_back(5), 4);
         // A reader already past the floor is unaffected.
         assert_eq!(read_all(&ring, 2).unwrap(), b"d\nnew\n");
+    }
+
+    #[test]
+    fn read_range_copies_across_the_wrap() {
+        let mut ring = Ring::new(8);
+        ring.push(b"0123456789ab");
+        assert_eq!(ring.read_range(4, 12).unwrap(), b"456789ab");
+        assert_eq!(ring.read_range(6, 10).unwrap(), b"6789");
+        assert_eq!(ring.read_range(12, 12).unwrap(), b"");
+        assert!(ring.read_range(3, 12).is_none());
+        assert!(ring.read_range(10, 8).is_none());
+    }
+
+    #[test]
+    fn lines_back_bounded_respects_floor_and_byte_cap() {
+        let mut ring = Ring::new(1024);
+        ring.push(b"before\n");
+        let floor = ring.total();
+        ring.push(&[b'x'; 500]);
+        ring.mark(floor + 200);
+        ring.mark(floor + 400);
+        // No newlines in the 500 'x' bytes: byte cap stops at 300 bytes back
+        // and snaps forward to the next safe mark.
+        let at = ring.lines_back_bounded(50, floor, 300);
+        assert!(at >= floor + 200 && at <= ring.total());
+        // With a floor after "before\n", never goes back into "before\n".
+        assert_eq!(ring.lines_back_bounded(50, floor, 1024), floor);
     }
 }

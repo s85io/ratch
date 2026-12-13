@@ -19,7 +19,7 @@ _ratch() {
     esac
 
     if [[ $cur == -* ]]; then
-        COMPREPLY=($(compgen -W "-e -E -n --ro -R -r -H -C -z -q -t -f -a --names --sh --fish --help --version" -- "$cur"))
+        COMPREPLY=($(compgen -W "-e -E -n --full --ro -R -r -H -C -z -q -t -f -a --names --sh --fish --help --version" -- "$cur"))
         return
     fi
 

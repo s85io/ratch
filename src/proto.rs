@@ -11,7 +11,7 @@
 
 use std::fmt;
 
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 /// The first version that can be sent [`ServerMsg::Settled`].
 pub const VERSION_SETTLED: u16 = 4;
 pub const MAX_PAYLOAD: usize = 4096;
@@ -83,6 +83,8 @@ pub struct Attach {
     /// Just the bytes: history whatever the program is doing now, and no
     /// attempt to set a terminal up for it. For reading output, not viewing.
     pub dump: bool,
+    /// Do not trim oversized full-scrollback repaints for this client.
+    pub full: bool,
     pub redraw: Redraw,
 }
 
@@ -160,6 +162,7 @@ mod kind {
 
 const FLAG_READONLY: u8 = 1;
 const FLAG_DUMP: u8 = 2;
+const FLAG_FULL: u8 = 4;
 const FLAG_SIGNALED: u8 = 1;
 
 fn frame(out: &mut Vec<u8>, kind: u8, flags: u8, payload: &[u8]) {
@@ -223,7 +226,9 @@ impl ClientMsg<'_> {
                 p[8] = a.redraw as u8;
                 p[9..11].copy_from_slice(&a.xpixel.to_le_bytes());
                 p[11..13].copy_from_slice(&a.ypixel.to_le_bytes());
-                let flags = (u8::from(a.readonly) * FLAG_READONLY) | (u8::from(a.dump) * FLAG_DUMP);
+                let flags = (u8::from(a.readonly) * FLAG_READONLY)
+                    | (u8::from(a.dump) * FLAG_DUMP)
+                    | (u8::from(a.full) * FLAG_FULL);
                 frame(
                     out,
                     kind::ATTACH,
@@ -278,6 +283,7 @@ impl ClientMsg<'_> {
                 ypixel: pixels_at(p, 11),
                 readonly: f.flags & FLAG_READONLY != 0,
                 dump: f.flags & FLAG_DUMP != 0,
+                full: f.flags & FLAG_FULL != 0,
                 redraw: Redraw::from_u8(p[8]).ok_or(bad)?,
             }),
             (kind::DETACH, 0) => ClientMsg::Detach,
@@ -425,6 +431,7 @@ mod tests {
                 ypixel: 1000,
                 readonly: true,
                 dump: true,
+                full: true,
                 redraw: Redraw::CtrlL,
             }),
             ClientMsg::Attach(Attach {

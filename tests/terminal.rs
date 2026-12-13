@@ -576,3 +576,194 @@ fn attaching_records_the_terminals_environment_for_env() {
         "{fish}"
     );
 }
+
+#[test]
+fn giant_scrollback_repaints_are_trimmed_on_attach_and_resize() {
+    let home = Home::new("trim");
+    // Simulate an omp/agy-style agent: on every SIGWINCH, wipe scrollback and
+    // dump a 60 kB kitty image plus 400 lines of conversation history.
+    let script = r#"
+repaint() {
+    sz=$(stty size)
+    printf '\033[?2026h\033[H\033[2J\033[3J'
+    printf '\033_Ga=d,d=I,i=7,q=2\033\\'
+    printf '\033_Ga=t,f=100,q=2,i=7;'
+    head -c 60000 /dev/zero | tr '\0' A
+    printf '\033\\\033[?7l'
+    i=0
+    while [ $i -lt 400 ]; do
+        printf 'turn-%03d conversation line with enough text to be realistic\r\n' "$i"
+        i=$((i + 1))
+    done
+    printf 'PROMPT-READY %s\r\nstatus\033[?7h\033[2A\033[2G\033[?2026l' "$sz"
+}
+trap repaint WINCH
+echo READY
+while :; do sleep 0.05; done
+"#;
+    home.start("s", script);
+    assert!(eventually(SOON, || {
+        std::fs::read(home.file("s.log")).is_ok_and(|log| contains(&log, b"READY"))
+    }));
+
+    // Default attach: trimmed to recent tail, logo dropped, delete kept.
+    let mut term = Term::sized(&home, &["attach", "s"], 24, 80);
+    term.expect("PROMPT-READY 24 80");
+    std::thread::sleep(Duration::from_millis(200));
+    term.pump(Duration::from_millis(50));
+    let seen = String::from_utf8_lossy(&term.seen).into_owned();
+    assert!(
+        seen.contains("turn-399"),
+        "missing tail: len={}",
+        seen.len()
+    );
+    assert!(
+        !seen.contains("turn-000"),
+        "head was not trimmed: len={}",
+        seen.len()
+    );
+    assert!(
+        !seen.contains("\x1b_Ga=t,"),
+        "dropped kitty logo was still sent"
+    );
+    assert!(
+        seen.contains("\x1b_Ga=d,d=I,i=7,q=2\x1b\\"),
+        "kitty delete was not preserved"
+    );
+    assert!(
+        seen.len() < 30_000,
+        "trimmed attach too big: {}",
+        seen.len()
+    );
+
+    // Live resize (e.g. phone rotation): trimmed again!
+    term.mark();
+    sys::set_winsize(
+        &term.master,
+        Winsize {
+            ws_row: 30,
+            ws_col: 50,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .unwrap();
+    term.expect("PROMPT-READY 30 50");
+    std::thread::sleep(Duration::from_millis(200));
+    term.pump(Duration::from_millis(50));
+    let resized = String::from_utf8_lossy(&term.seen).into_owned();
+    assert!(resized.contains("turn-399"), "missing tail on resize");
+    assert!(!resized.contains("turn-000"), "resize was not trimmed");
+    assert!(
+        !resized.contains("\x1b_Ga=t,"),
+        "kitty logo sent on live resize"
+    );
+    assert!(
+        resized.len() < 35_000,
+        "trimmed resize too big: {}",
+        resized.len()
+    );
+    term.send(DETACH);
+    term.finish();
+
+    // `--full` opts out of trimming and receives the entire repaint.
+    let mut full = Term::sized(&home, &["attach", "--full", "s"], 24, 80);
+    full.expect("PROMPT-READY 24 80");
+    let full_seen = String::from_utf8_lossy(&full.seen).into_owned();
+    assert!(
+        full_seen.contains("turn-000") && full_seen.contains("turn-399"),
+        "--full did not receive full repaint: len={}",
+        full_seen.len()
+    );
+    full.send(DETACH);
+    full.finish();
+}
+
+#[test]
+fn non_sync_scrollback_repaints_are_trimmed_too() {
+    let home = Home::new("trim_nonsync");
+    let script = r#"
+repaint() {
+    printf '\033[2J\033[3J\033[H'
+    i=0
+    while [ $i -lt 400 ]; do
+        printf 'row-%03d non-sync history line padding here\r\n' "$i"
+        i=$((i + 1))
+    done
+    printf 'NONSYNC-END\033[2A\033[?25h'
+}
+trap repaint WINCH
+echo READY
+while :; do sleep 0.05; done
+"#;
+    home.start("s", script);
+    assert!(eventually(SOON, || {
+        std::fs::read(home.file("s.log")).is_ok_and(|log| contains(&log, b"READY"))
+    }));
+    let mut term = Term::sized(&home, &["attach", "s"], 24, 80);
+    term.expect("NONSYNC-END");
+    let seen = String::from_utf8_lossy(&term.seen).into_owned();
+    assert!(seen.contains("row-399"));
+    assert!(
+        !seen.contains("row-000"),
+        "non-sync repaint was not trimmed"
+    );
+    term.send(DETACH);
+    term.finish();
+}
+
+#[test]
+fn rapid_resizes_are_coalesced_into_one_sigwinch() {
+    let home = Home::new("debounce");
+    let script =
+        "trap 'echo SIZE:$(stty size)' WINCH; echo SIZE:$(stty size); while :; do sleep 0.02; done";
+    let mut term = Term::spawn(&home, &["new", "s", "sh", "-c", script]);
+    term.expect("SIZE:24 80");
+    term.mark();
+    for step in 1..=6u16 {
+        sys::set_winsize(
+            &term.master,
+            Winsize {
+                ws_row: 30 + step,
+                ws_col: 50 + step,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    term.expect("SIZE:36 56");
+    std::thread::sleep(Duration::from_millis(200));
+    term.pump(Duration::from_millis(50));
+    let seen = String::from_utf8_lossy(&term.seen).into_owned();
+    for dropped in ["SIZE:31 51", "SIZE:32 52", "SIZE:33 53", "SIZE:34 54"] {
+        assert!(!seen.contains(dropped), "storm not debounced: {seen:?}");
+    }
+    term.send(DETACH);
+    term.finish();
+}
+
+#[test]
+fn same_size_nudge_hides_narrower_repaint_from_attaching_client() {
+    let home = Home::new("nudge_hide");
+    let script = "last=$(stty size); echo \"SZ:$last\"; \
+        trap 'now=$(stty size); [ \"$now\" = \"$last\" ] || { last=$now; echo \"SZ:$now\"; }' WINCH; \
+        while :; do sleep 0.02; done";
+    let mut term = Term::spawn(&home, &["new", "s", "sh", "-c", script]);
+    term.expect("SZ:24 80");
+    term.send(DETACH);
+    term.finish();
+
+    let mut re = Term::spawn(&home, &["attach", "-n", "0", "s"]);
+    re.expect("SZ:24 80");
+    std::thread::sleep(Duration::from_millis(300));
+    re.pump(Duration::from_millis(50));
+    let seen = String::from_utf8_lossy(&re.seen).into_owned();
+    assert!(
+        !seen.contains("SZ:24 79"),
+        "throwaway nudge repaint leaked to client: {seen:?}"
+    );
+    re.send(DETACH);
+    re.finish();
+}

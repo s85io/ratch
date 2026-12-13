@@ -44,7 +44,7 @@ flowchart LR
     C2 <-->|unix socket| M
     subgraph M["ratch master — one per session"]
         direction TB
-        R["ring buffer<br/>last 1 MB of output"]
+        R["ring buffer<br/>last 4 MB of output"]
         S["mode tracker<br/>what the program switched on"]
     end
     M <-->|pty| P["⚙️ your program"]
@@ -133,6 +133,7 @@ Before the command, or after the session name.
 | `-e <char>` | Detach character, as a character or `^X` (default `^\`) |
 | `-E` | No detach character |
 | `-n <lines>` | History to show on attach (default: last 128 kB; `0`: none) |
+| `--full` | Do not trim oversized full-scrollback repaints |
 | `--ro` | Attach read-only |
 | `-R none\|clear` | `clear` wipes the screen and scrollback before attaching |
 | `-r none\|ctrl_l\|winch` | How to ask the program to redraw (default `winch`) |
@@ -186,12 +187,16 @@ ratch work omp -c
   it says `[ratch: restoring session 'work']`.
 - 📜 **Scrolling back** is the terminal's own. Claude Code does not reprint
   its conversation when it repaints, so what you scroll through is the
-  history ratch replays (`-n` sets how much). omp reprints its own and
-  clears what was there.
+  history ratch replays (`-n` sets how much). Full-scrollback agents such as
+  omp and agy wipe scrollback (`CSI 3J`) and reprint the whole conversation
+  on attach or resize; ratch automatically trims oversized linear repaints
+  to a recent tail (~4 screens, dropping scrolled-off inline images) so
+  attaching and resizing from a phone stays fast (`--full` disables this).
 - 📱 **Desktop and phone.** The window has the size of the terminal used
-  last: attached, typed or clicked in. When the phone detaches, the desktop
-  gets its size back at once; a phone's terminal in the background does
-  not shrink it.
+  last: attached, typed or clicked in. Rapid live resizes are debounced so a
+  window drag or mobile keyboard animation triggers a single repaint. When
+  the phone detaches, the desktop gets its size back at once; a phone's
+  terminal in the background does not shrink it.
 - ⌨️ **The detach key** still works when the agent switches on the kitty
   keyboard protocol, as omp does.
 
