@@ -10,7 +10,7 @@ makedepends=('cargo')
 provides=('ratch')
 conflicts=('ratch-git')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('8893cf05b9d5bdd27a7ecb6b96363934f023a3af4191a0423e5ca5e8148238a4')
 
 prepare() {
   cd "$pkgname-$pkgver"
