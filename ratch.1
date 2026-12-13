@@ -1,4 +1,4 @@
-.TH RATCH 1 "2026-10-15" "ratch 0.2.0" "User Commands"
+.TH RATCH 1 "2026-12-13" "ratch 0.3.0" "User Commands"
 .SH NAME
 ratch \- detachable terminal sessions without terminal emulation
 .SH SYNOPSIS
@@ -101,7 +101,15 @@ Detach character, given as a character or in caret notation. Default
 No detach character.
 .TP
 .BI \-n " lines"
-History to show on attach. Default: the last 128 kB. 0 shows none.
+History to show on attach. Default: the last 128 kB. 0 shows none (and trims
+an initial full-scrollback repaint to the visible viewport).
+.TP
+.B \-\-full
+Do not trim oversized full-scrollback
+.RB ( "CSI 3J" )
+repaints. By default, linear repaints that exceed a recent scrollback tail
+are trimmed on the master so attaching and resizing long TUI sessions stays
+fast over mobile links.
 .TP
 .B \-\-ro
 Attach read-only.

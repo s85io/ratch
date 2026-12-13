@@ -1,5 +1,5 @@
 pkgname=ratch
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc='Detachable terminal sessions without terminal emulation'
 arch=('x86_64' 'aarch64')
@@ -10,7 +10,7 @@ makedepends=('cargo')
 provides=('ratch')
 conflicts=('ratch-git')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
-sha256sums=('0f0dc3fa7cc37f6b211be96f381237ddd1d986e7b1481479319b93a6154354b3')
+sha256sums=('SKIP')
 
 prepare() {
   cd "$pkgname-$pkgver"

@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.0
+
+Fast attach and resize for long-running TUI sessions (especially on mobile):
+
+- Oversized full-scrollback repaints (`CSI 3J`, as emitted by agents such as
+  omp and agy on attach or resize) are now trimmed on the master to a recent
+  tail (~4 screens, dropping scrolled-off inline Kitty graphics while keeping
+  image deletes, modes, colours and hyperlinks intact). Pass `--full` to
+  receive full untrimmed repaints.
+- Rapid live window resizes (window drags, mobile keyboard animations) are
+  debounced (~100 ms) so the program receives a single `SIGWINCH` for the
+  final size instead of a repaint storm.
+- Same-size attaches no longer stream the throwaway `cols - 1` nudge repaint
+  to the attaching client.
+- When a program answers attach with its own `CSI 3J` repaint, redundant
+  stale history replay is skipped instead of sent and immediately wiped.
+- Interactive `-n <lines>` replay respects the last scrollback clear and is
+  byte-bounded so TUI sessions without newlines cannot pull megabytes of raw
+  buffer; `-n 0` also trims the initial `CSI 3J` repaint to the viewport.
+- Slow clients that fall behind superseded repaints or wrap the ring (now
+  4 MB) land cleanly on the latest complete primary-screen repaint instead of
+  stopping mid-frame without the bottom prompt.
+
+The protocol is now version 5 (`--full` flag on attach). New clients still
+attach cleanly to older masters, and older clients automatically benefit from
+server-side repaint trimming when connecting to a 0.3.0 master.
+
 ## 0.2.0
 
 For programs such as Claude Code and omp:
