@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.4.0
+
+Seamless switching between desktop and mobile terminals without size conflicts
+or resize flicker:
+
+- Automatic parking for mismatched terminals: when a terminal of a different
+  size attaches or takes over a session, other interactive terminals are
+  paused before the pty resizes, reset their TUI modes cleanly (without
+  toggling focus mode 1004), and display a status notice instead of receiving
+  corrupted output formatted for another width.
+- Automatic takeover on activity: pressing any key or focusing a parked
+  terminal cleanly reclaims the session, restores its full size and terminal
+  modes inside a flicker-free synchronized hold, and consumes the wake-up key
+  so it is never accidentally typed into the running program. Detaching or
+  losing connection on the active terminal automatically resumes the parked
+  terminal. Same-size clients and `--ro` watchers stay live without parking.
+- Fixed multi-client resize ping-pong and flicker: automatic terminal query
+  replies (cursor position, colour scheme mode 2031, device attributes,
+  DECRPM, OSC/DCS/APC replies), focus-out events, and passive mouse hover no
+  longer count as user activity and are stripped for non-owner clients instead
+  of leaking into the pty. Rapid ownership resizes are also debounced.
+
+The protocol is now version 6 (`Parked`, `Resumed`, `TakeOver`). Older clients
+continue to work with 0.4.0 masters (without parking), and 0.4.0 clients still
+attach cleanly to older masters.
+
 ## 0.3.0
 
 Fast attach and resize for long-running TUI sessions (especially on mobile):
