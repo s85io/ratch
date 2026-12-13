@@ -2,7 +2,7 @@ class Ratch < Formula
   desc "Detachable terminal sessions without terminal emulation"
   homepage "https://github.com/s85io/ratch"
   url "https://github.com/s85io/ratch/archive/refs/tags/v0.3.0.tar.gz"
-  # sha256 "fill in from the release"
+  sha256 "179ec07512023437b0257395d858aa39e00f8be8eaf02ea96ee5fa5cb391b2db"
   license "GPL-2.0-or-later"
   head "https://github.com/s85io/ratch.git", branch: "main"
 
